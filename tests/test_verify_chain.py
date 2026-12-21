@@ -345,3 +345,59 @@ def test_error_line_fails_with_checkpoint_options(tmp_path):
     code, result = verify_json(write_lines(tmp_path / "failed.jsonl", rows), *TRUST)
     assert code == 1
     assert result["chain"]["detail"] == "the export ended with an error: key_revoked"
+
+
+def only_trailer(name: str, **change) -> list[dict]:
+    rows = read_lines(name)
+    return [{"trailer": trailer(rows) | {"count": 0} | change}]
+
+
+def test_stripped_http_export_fails(tmp_path):
+    result = verify(write_lines(tmp_path / "stripped.jsonl", only_trailer("export.jsonl")))
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: trailer range 1 to 8 holds 8 events, not the 0 read\n"
+
+
+def test_stripped_http_range_fails(tmp_path):
+    result = verify(write_lines(tmp_path / "stripped.jsonl", only_trailer("range.jsonl")), "--anchor", anchor(3))
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: trailer range 4 to 8 holds 5 events, not the 0 read\n"
+
+
+def test_empty_chain_http_export_ok(tmp_path):
+    result = verify(write_lines(tmp_path / "empty.jsonl", only_trailer("export.jsonl", to_seq=0)))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.startswith("OK: 0 events, tenant 0193e5a0-0000-7000-8000-000000000001, head ")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"from_seq": 5, "to_seq": 3}, "trailer range 5 to 3 is not a range"),
+        ({"from_seq": 0, "to_seq": 0}, "trailer range 0 to 0 is not a range"),
+        ({"from_seq": 2, "to_seq": 1}, "trailer range 2 to 1 is not a range"),
+    ],
+)
+def test_http_trailer_not_a_range_fails(tmp_path, change, message):
+    result = verify(write_lines(tmp_path / "bad.jsonl", only_trailer("export.jsonl", **change)))
+    assert result.returncode == 1
+    assert result.stdout == f"FAIL: {message}\n"
+
+
+@pytest.mark.parametrize("name", ["from_seq", "to_seq"])
+def test_http_trailer_half_a_range_fails(tmp_path, name):
+    rows = read_lines("export.jsonl")
+    del trailer(rows)[name]
+    result = verify(write_lines(tmp_path / "half.jsonl", rows))
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: trailer has one of from_seq and to_seq without the other\n"
+
+
+def test_scoped_range_with_redacted_lines_ok(tmp_path):
+    rows = read_lines("range.jsonl")
+    rows[0] = redact(rows[0])
+    rows[2] = redact(rows[2])
+    trailer(rows)["redacted"] = 2
+    result = verify(write_lines(tmp_path / "scoped.jsonl", rows), "--anchor", anchor(3))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.endswith(", sequences 4 to 8 after anchor 3, 2 redacted: content and AI system not checked\n")

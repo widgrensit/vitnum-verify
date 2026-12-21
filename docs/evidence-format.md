@@ -174,18 +174,25 @@ redacted line, a duplicate key in any object, a value of the wrong JSON
 type, `NaN` or `Infinity`, a line after the trailer, a checkpoint line
 after an event line, an error line, no trailer, and a trailer:
 
-1. whose `count` is not the number of event lines;
+1. whose `count` is not the number of event lines, redacted lines
+   included;
 2. whose `checkpoints` is not the number of checkpoint lines, whether or
    not the verifier was asked to check checkpoints (an absent
    `checkpoints` counts as 0, so an export with checkpoint lines must
    state it, and one stripped of them fails);
 3. whose `from_seq` is not the first event's `sequence_num`, or `to_seq`
    not the last one's, when it has events;
-4. whose `redacted` (absent counts as 0) is not the number of redacted
+4. that has one of `from_seq` and `to_seq` without the other, or whose
+   lines are not exactly the sequence numbers `from_seq` to `to_seq` in
+   order: `count` must be `to_seq - from_seq + 1` when `to_seq >=
+   from_seq >= 1`, and 0 for the empty chain (`from_seq` 1, `to_seq` 0);
+   any other range is refused. So an HTTP export stripped of its events
+   and given a `count` of 0 fails;
+5. whose `redacted` (absent counts as 0) is not the number of redacted
    lines;
-5. whose `anchor` is not `null` and is not the anchor the verifier was
+6. whose `anchor` is not `null` and is not the anchor the verifier was
    given, or that states one when none was given;
-6. whose tenant is not the events' tenant.
+7. whose tenant is not the events' tenant.
 
 A checkpoint's `version` is a JSON integer too. Checkpoints are read
 before the events when a file export is made, so every checkpoint in it

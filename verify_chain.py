@@ -11,10 +11,12 @@ from its envelope, and checks each event links to the one before. The export
 ends with a trailer line giving the tenant, the event count and the
 number of checkpoint lines (absent counts as 0); a file without it, or
 with a different count, fails, so a truncated export, or one with its
-checkpoint lines removed, cannot pass. An export that ended with an
-{"error": ...} line in place of a trailer fails. Events removed from the
-end before the export show only against a receipt you kept: pass it with
---receipt.
+checkpoint lines removed, cannot pass. The trailer of GET /v1/export also
+states its range, from_seq to to_seq (1 to 0 for an empty chain), and its
+lines must be exactly that range, so one stripped of its events and given
+a count of 0 fails too. An export that ended with an {"error": ...} line
+in place of a trailer fails. Events removed from the end before the
+export show only against a receipt you kept: pass it with --receipt.
 
 An export of a range that starts after sequence 1 needs --anchor SEQ:HASH,
 the hash of the event before its first, taken from a checkpoint or receipt
@@ -335,6 +337,18 @@ def check_trailer(
         raise ValueError(f"trailer range starts at {trailer['from_seq']}, the events at {first}")
     if count > 0 and "to_seq" in trailer and trailer["to_seq"] != last:
         raise ValueError(f"trailer range ends at {trailer['to_seq']}, the events at {last}")
+    if ("from_seq" in trailer) != ("to_seq" in trailer):
+        raise ValueError("trailer has one of from_seq and to_seq without the other")
+    if "from_seq" in trailer:
+        low, high = trailer["from_seq"], trailer["to_seq"]
+        if (low, high) == (1, 0):
+            size = 0
+        elif low < 1 or high < low:
+            raise ValueError(f"trailer range {low} to {high} is not a range")
+        else:
+            size = high - low + 1
+        if count != size:
+            raise ValueError(f"trailer range {low} to {high} holds {size} events, not the {count} read")
     if trailer.get("redacted", 0) != redacted:
         raise ValueError(f"trailer does not match the {redacted} redacted events read")
     stated = trailer.get("anchor")

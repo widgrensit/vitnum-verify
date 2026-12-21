@@ -12,22 +12,23 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 VERIFIER = os.path.join(ROOT, "verify_chain.py")
 PACK = os.path.join(ROOT, "evidence_pack.py")
+OTLP = os.path.join(ROOT, "otlp_commitment.py")
 
 
 def fixture(name: str) -> str:
     return os.path.join(FIXTURES, name)
 
 
-def run(script: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", script, *args], capture_output=True, text=True, check=False)
+def run(script: str, *args: str, **opts) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", script, *args], capture_output=True, text=True, check=False, **opts)
 
 
-def verify(*args: str) -> subprocess.CompletedProcess:
-    return run(VERIFIER, *args)
+def verify(*args: str, **opts) -> subprocess.CompletedProcess:
+    return run(VERIFIER, *args, **opts)
 
 
-def verify_json(*args: str) -> tuple[int, dict]:
-    result = verify(*args, "--json")
+def verify_json(*args: str, **opts) -> tuple[int, dict]:
+    result = verify(*args, "--json", **opts)
     return result.returncode, json.loads(result.stdout)
 
 

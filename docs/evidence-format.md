@@ -1,7 +1,8 @@
 # vitnum evidence format
 
 Version 1. This is everything an auditor needs to check vitnum evidence
-with a verifier of their own. `verify_chain.py` in this repository is one such
+with a verifier of their own. `verify_chain.py` in the vitnum-verify
+repository (https://github.com/widgrensit/vitnum-verify) is one such
 verifier; where it and this document disagree, this document is meant and
 the script has a bug.
 
@@ -72,14 +73,20 @@ cut from the end. Section 5 and 6 do.
 
 ## 4. Export format
 
-An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each),
-in this order:
+An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each).
+vitnum writes two kinds: a *file export*, written on the vitnum host by its
+operator, always of the whole chain, and an *HTTP export*
+(`GET /v1/export`), of the whole chain or a range of it, for a read key.
+Their lines come in this order:
 
 1. zero or more checkpoint lines, `{"checkpoint": C}`, oldest first, where
-   `C` is a checkpoint object (section 5);
-2. one line per event, in sequence order;
-3. one trailer line, `{"trailer": {"tenant_id": T, "count": N,
-   "checkpoints": K}}`.
+   `C` is a checkpoint object (section 5); only a file export has them;
+2. one line per event, in sequence order: an event line, or in an HTTP
+   export a redacted line (section 4.2);
+3. one trailer line (section 4.3), or, when an HTTP export failed after it
+   started, one error line in its place (section 4.4).
+
+### 4.1 Event lines
 
 An event line holds exactly these keys: `hash_version`, `tenant_id`,
 `stream`, `sequence_num`, `event_id`, `ai_system_id`, `occurred_at`,
@@ -89,17 +96,125 @@ An event line holds exactly these keys: `hash_version`, `tenant_id`,
 `sequence_num` and `hash_version` are JSON integers; `trace_id`,
 `parent_event_id` and `commitment_scheme` are strings or null.
 
-A verifier must refuse: a key missing or extra, a duplicate key in any
-object, a value of the wrong JSON type, `NaN` or `Infinity`, a line after
-the trailer, a checkpoint line after an event line, no trailer, a trailer
-whose `count` is not the number of event lines or whose `checkpoints` is
-not the number of checkpoint lines (an absent `checkpoints` counts as 0,
-so an export with checkpoint lines must state it), and a trailer tenant
-that is not the events' tenant. `count`, `checkpoints` and a checkpoint's
-`version` are JSON integers: `true` or `1.0` is the wrong type. Checkpoints are read before the events when the
-export is made, so every checkpoint in an export names an event in it.
+### 4.2 Redacted lines
 
-The export is written unchecked: its verdict is the verifier's alone.
+A read key scoped to some AI systems gets every event of the other AI
+systems as a redacted line, so the chain still links. It holds exactly:
+
+```json
+{"sequence_num": 7, "prev_hash": "<hex>", "event_hash": "<hex>", "redacted": true}
+```
+
+`sequence_num` is a JSON integer, `prev_hash` and `event_hash` 64
+lowercase hex digits, and `redacted` the JSON `true`. A line holding the
+key `redacted` is a redacted line, and any other key or value fails it.
+Its `event_hash` cannot be recomputed, so the verifier checks only rules 1
+and 2 of section 3 for it: its `sequence_num` follows the one before and
+its `prev_hash` is the `event_hash` before it. The next event must then
+link to its `event_hash`, which is taken as stated, also for receipts and
+checkpoints at its sequence number. Nothing about what it stands for is
+checked: not its content, not its tenant, not which AI system it came
+from. So a server could show an event of the key's own AI systems as
+redacted, with its true hashes, and the export would still pass. A
+verifier must report how many redacted lines it read, must give no
+verdict better than INCOMPLETE for an export that holds any unless the
+auditor accepts that many (`verify_chain.py --allow-redacted N`), and must
+offer to refuse them all (`verify_chain.py --full`) for a key that covers
+every AI system. Only an HTTP export holds redacted lines: a file export
+that holds one is refused.
+
+### 4.3 Trailer
+
+A file export ends with:
+
+```json
+{"trailer": {"tenant_id": T, "count": N, "checkpoints": K}}
+```
+
+An HTTP export ends with:
+
+```json
+{"trailer": {"tenant_id": T, "count": N, "from_seq": F, "to_seq": L,
+             "anchor": A, "redacted": R}}
+```
+
+| Key | Value |
+|---|---|
+| `tenant_id` | the tenant's UUID |
+| `count` | the number of event lines, redacted ones included |
+| `checkpoints` | the number of checkpoint lines |
+| `from_seq`, `to_seq` | the first and last sequence numbers of the range, bounded by the head when the export started; an empty chain gives 1 and 0 |
+| `anchor` | `null` when the range starts at 1, otherwise `{"sequence_num": S - 1, "event_hash": "<hex>"}`, where `S` is the first exported event's `sequence_num` and the hash its stored `prev_hash` |
+| `redacted` | the number of redacted lines |
+
+`count`, `checkpoints`, `from_seq`, `to_seq` and `redacted` are JSON
+integers: `true` or `1.0` is the wrong type. A trailer holds exactly the
+keys of one of the two shapes; one with a key missing or extra is refused.
+Its shape says which export it ends, and so which lines may come before
+it: checkpoint lines only in a file export, redacted lines only in an
+HTTP export.
+
+The trailer is not signed. It catches an export cut short by accident,
+such as a download that stopped, not one cut or stripped on purpose:
+whoever removes lines can rewrite the trailer to match. Only a checkpoint
+or receipt the auditor holds independently of the export catches that
+(sections 5.3 and 7). The `anchor` in it is the server's word too: a
+range that starts after 1 is checked from an anchor the verifier is given
+by someone who holds it (a checkpoint or receipt, section 5.3), and the
+trailer's `anchor` must be that one.
+
+### 4.4 Error line
+
+An HTTP export streams its lines as it reads them, so once the status is
+sent a failure can only be told in the body. It then ends with
+`{"error": CODE}` in place of the trailer, after the lines already sent:
+
+| `CODE` | Cause |
+|---|---|
+| `export_interrupted` | the database failed, or the export crashed |
+| `key_revoked` | the read key was revoked during the export (it is checked again every few seconds while the export runs) |
+| `export_timeout` | the export ran longer than the configured maximum |
+
+Such an export is incomplete: a verifier must fail it, whatever came
+before.
+
+### 4.5 What a verifier refuses
+
+A verifier must refuse: a key missing or extra in an event line or a
+redacted line, a duplicate key in any object, a value of the wrong JSON
+type, `NaN` or `Infinity`, a line after the trailer, a checkpoint line
+after an event line, an error line, no trailer, and a trailer:
+
+0. that does not hold exactly the keys of a file export's or an HTTP
+   export's trailer (section 4.3), or that follows a line its shape does
+   not allow: a redacted line before a file export's trailer, a
+   checkpoint line before an HTTP export's;
+1. whose `count` is not the number of event lines, redacted lines
+   included;
+2. of a file export, whose `checkpoints` is not the number of checkpoint
+   lines, whether or not the verifier was asked to check checkpoints;
+3. whose `from_seq` is not the first event's `sequence_num`, or `to_seq`
+   not the last one's, when it has events;
+4. that has one of `from_seq` and `to_seq` without the other, or whose
+   lines are not exactly the sequence numbers `from_seq` to `to_seq` in
+   order: `count` must be `to_seq - from_seq + 1` when `to_seq >=
+   from_seq >= 1`, and 0 for the empty chain (`from_seq` 1, `to_seq` 0);
+   any other range is refused;
+5. of an HTTP export, whose `redacted` is not the number of redacted
+   lines;
+6. whose `anchor` is not `null` and is not the anchor the verifier was
+   given, or that states one when none was given;
+7. whose tenant is not the events' tenant.
+
+These rules catch an export cut short or garbled by accident. They do not
+catch lines removed on purpose, by someone who also rewrites the unsigned
+trailer to match; section 7 says what does.
+
+A checkpoint's `version` is a JSON integer too. Checkpoints are read
+before the events when a file export is made, so every checkpoint in it
+names an event in it.
+
+An export is written unchecked: its verdict is the verifier's alone.
 
 ## 5. Checkpoints
 
@@ -243,12 +358,27 @@ your TSA CA certificates:
 3. Check the trailer.
 4. Check every checkpoint, exported and kept, as section 5.3.
 5. Check every time stamp as section 6.
-6. The verdict is OK only when every check ran and passed, FAIL when any
+6. Given pinned public keys, require at least one checkpoint, exported or
+   kept, that passes rules 3 and 4 of section 5.3: signed by a pinned key
+   and matching the chain. Without one the verdict is FAIL: anyone can
+   recompute a chain and its trailer, so nothing else ties the export to
+   vitnum. Report how many events come after the newest such checkpoint;
+   no signature covers them, only receipts you hold.
+7. The verdict is OK only when every check ran and passed, FAIL when any
    check failed, and INCOMPLETE when none failed but some could not run,
-   for want of a public key, a TSA CA or a tool. INCOMPLETE is not a pass:
-   `verify_chain.py` exits 0 for OK, 1 for FAIL and 2 for INCOMPLETE.
-   Report each check on its own: a chain that fails at event 57 with a
-   matching checkpoint at 50 shows the change came after 50.
+   for want of a public key, a TSA CA or a tool, or when the export holds
+   redacted lines the auditor did not accept (section 4.2). INCOMPLETE is
+   not a pass: `verify_chain.py` exits 0 for OK, 1 for FAIL and 2 for
+   INCOMPLETE. Report each check on its own: a chain that fails at event
+   57 with a matching checkpoint at 50 shows the change came after 50.
+
+Every value in an export is the operator's text. A verifier that prints
+one escapes its control characters, so that it cannot move the cursor or
+hide a line of the verifier's own; `verify_chain.py` and
+`evidence_pack.py` escape every character Python does not count as
+printable, as `repr` does. A verifier runs `openssl`, or any tool, from
+an absolute path it found outside the current directory, never one the
+export or pack could supply.
 
 Receipts returned by `POST /v1/events` (`sequence_num`, `event_hash`) are
 unsigned checkpoints of one event: check them as step 4 without the
@@ -276,9 +406,11 @@ checkpoints, against the recipient's own public keys and TSA CA, which it
 requires. It never uses the keys, certificates or arguments in the pack:
 whoever builds a pack chooses those, and could pack a forged export with
 a key of their own. It prints the key ids and CA fingerprints it used and
-warns when the pack's copies differ. For a pack of a range, the recipient
-passes `--anchor` (and `--full`) to `check` as to the verifier: the
-anchor is trust too, so the pack's is never used. The pack proves nothing by itself:
+warns when the pack's copies differ. It runs the verifier from a new empty
+directory, with absolute paths, so no file in the pack can stand in for a
+tool. For a pack of a range, the recipient passes `--anchor` (and `--full`
+or `--allow-redacted`) to `check` as to the verifier: the anchor is trust
+too, so the pack's is never used. The pack proves nothing by itself:
 anyone can rebuild it. Its value is that a recipient can recheck every
 claim in it from the raw files, against keys they pinned, with tools they
 trust.

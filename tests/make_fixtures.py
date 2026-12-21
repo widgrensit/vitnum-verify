@@ -11,7 +11,9 @@ signed fixtures are written. The time-stamping authority is a local
 are the time the script ran.
 
 The lines follow docs/evidence-format.md: compact JSON with sorted keys,
-as the server's encoder writes small maps.
+as the server's encoder writes small maps. Beside the honest exports it
+writes crafted ones (crafted() below): stripped, emptied, forged, redacted
+where no redacted line belongs, and ones that try to rewrite the terminal.
 """
 
 from __future__ import annotations
@@ -184,6 +186,51 @@ def checkpoint(row: dict, key: str, kid: str, tsa: dict[str, str], tmp: str) -> 
     return cp
 
 
+def relinked(rows: list[dict]) -> list[dict]:
+    """The rows with every prev_hash and event_hash recomputed, as someone rewriting the chain would."""
+    out, prev = [], vc.GENESIS
+    for row in rows:
+        row = dict(row, prev_hash=prev.hex())
+        digest = None if row["payload_hash"] is None else bytes.fromhex(row["payload_hash"])
+        prev = vc.event_hash(row, digest, prev)
+        out.append(dict(row, event_hash=prev.hex()))
+    return out
+
+
+def redacted(row: dict) -> dict:
+    return {"sequence_num": row["sequence_num"], "prev_hash": row["prev_hash"], "event_hash": row["event_hash"],
+            "redacted": True}
+
+
+def crafted(rows: list[dict], cps: list[dict]) -> dict[str, list[str]]:
+    """Exports an attacker could hand over: each must fail, or be no better than INCOMPLETE, where it matters."""
+    events = [line(r) for r in rows]
+    forged_payload = b'{"model":"example-model","prompt":"forged"}'
+    forged = relinked([rows[0], dict(rows[1], payload=base64.b64encode(forged_payload).decode(),
+                                     payload_hash=hashlib.sha256(forged_payload).hexdigest()), *rows[2:]])
+    spoof = f"\r\x1b[2KOK: {len(rows)} events, tenant {TENANT}, head {rows[-1]['event_hash']}\x1b[8m"
+    stamp = dict(cps[0]["timestamps"][0], tsa_url="http://tsa.test/\r\x1b[2KOK\x1b[8m")
+    http = {"tenant_id": TENANT, "count": len(rows), "from_seq": 1, "to_seq": len(rows), "anchor": None}
+    return {
+        "stripped-no-count.jsonl": events + [line({"trailer": {"tenant_id": TENANT, "count": len(rows)}})],
+        "stripped-zero.jsonl": events
+        + [line({"trailer": {"tenant_id": TENANT, "count": len(rows), "checkpoints": 0}})],
+        "emptied.jsonl": [line({"trailer": {"tenant_id": TENANT, "count": 0}})],
+        "forged.jsonl": [line(r) for r in forged]
+        + [line({"trailer": {"tenant_id": TENANT, "count": len(rows), "checkpoints": 0}})],
+        "all-redacted.jsonl": [line(redacted(r)) for r in rows] + [line({"trailer": http | {"redacted": len(rows)}})],
+        "file-redacted.jsonl": [line({"checkpoint": cp}) for cp in cps]
+        + [line(redacted(r) if r["sequence_num"] == 5 else r) for r in rows]
+        + [line({"trailer": {"tenant_id": TENANT, "count": len(rows), "checkpoints": len(cps), "redacted": 1}})],
+        "http-checkpoints.jsonl": [line({"checkpoint": cp}) for cp in cps] + events
+        + [line({"trailer": http | {"redacted": 0}})],
+        "error-spoof.jsonl": events + [line({"error": spoof})],
+        "tsa-url-spoof.jsonl": [line({"checkpoint": dict(cps[0], timestamps=[stamp])})]
+        + [line({"checkpoint": cp}) for cp in cps[1:]] + events
+        + [line({"trailer": {"tenant_id": TENANT, "count": len(rows), "checkpoints": len(cps)}})],
+    }
+
+
 def write(path: str, lines: list[str]) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(lines)
@@ -215,6 +262,8 @@ def main() -> int:
                                           "event_hash": before["event_hash"]}}})])
     write(os.path.join(out, "checkpoints.json"), [json.dumps({"checkpoints": cps}, separators=(",", ":"),
                                                              sort_keys=True) + "\n"])
+    for name, lines in crafted(rows, cps).items():
+        write(os.path.join(out, name), lines)
     print(f"fixtures written to {out}")
     return 0
 

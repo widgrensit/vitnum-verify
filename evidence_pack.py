@@ -4,26 +4,31 @@
 Usage:
   evidence_pack.py build --export CHAIN.jsonl --out DIR [--checkpoints FILE ...]
                          [--pubkey KEYS ...] [--tsa-ca PEM] [--tsa-untrusted PEM]
-                         [--tenant UUID] [--anchor SEQ:HASH] [--full] [--zip]
+                         [--tenant UUID] [--anchor SEQ:HASH] [--full] [--allow-redacted N]
+                         [--openssl PATH] [--zip]
   evidence_pack.py check DIR --pubkey KEYS [--pubkey KEYS ...] --tsa-ca PEM
                          [--tsa-untrusted PEM] [--tenant UUID] [--anchor SEQ:HASH] [--full]
+                         [--allow-redacted N] [--openssl PATH]
 
 build copies the export, the checkpoints you kept, the public keys and the
 TSA certificates into DIR/evidence, writes each RFC 3161 token as a DER
 file, runs verify_chain.py (from beside this script) on the copies, and
 writes its JSON result, an offline HTML report and a manifest with the
 SHA-256 of every file and the verdict. --zip also writes DIR.zip.
---anchor and --full go to the verifier as they are, for an export of a
-range from GET /v1/export (the ANCHOR line verify_chain.py prints for a
-signed checkpoint is the anchor of a range that starts after it) or one
-read with a key that covers every AI system. check takes them from you
-again, as it takes the keys.
+--anchor, --full, --allow-redacted and --openssl go to the verifier as
+they are, for an export of a range from GET /v1/export (the ANCHOR line
+verify_chain.py prints for a signed checkpoint is the anchor of a range
+that starts after it), one read with a key that covers every AI system,
+or one whose redacted lines you accept. check takes them from you again, as it takes the keys. The
+verifier runs in an empty temporary directory, given absolute paths, so
+nothing in the pack is run.
 
 check recomputes every hash in DIR/manifest.json and reruns the verifier
 on the packed export and checkpoints against YOUR public keys and TSA CA,
 never the ones in the pack, which anyone building a pack can choose: it
 prints the key ids and CA fingerprints it used, and warns when the pack's
-own copies differ. It compares the verdict with the manifest's. Exit 0 when
+own copies differ. It compares the verdict with the manifest's, and prints
+every text from the pack with control characters escaped. Exit 0 when
 the pack is whole and its verdict is OK; 2 when it is whole and the
 verdict is INCOMPLETE (a check was skipped); 1 otherwise. build exits the
 same way on its verdict.
@@ -37,6 +42,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import functools
 import hashlib
 import html
 import importlib.util
@@ -46,6 +52,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 FORMAT = "vitnum-evidence-pack-1"
@@ -63,14 +70,16 @@ def sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def run_verifier(root: str, args: list[str]) -> dict:
-    result = subprocess.run(
-        [sys.executable, "-I", VERIFIER, *args, "--json"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def run_verifier(args: list[str]) -> dict:
+    """Runs the verifier from an empty directory: every path in args must be absolute."""
+    with tempfile.TemporaryDirectory() as empty:
+        result = subprocess.run(
+            [sys.executable, "-I", VERIFIER, *args, "--json"],
+            cwd=empty,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     try:
         return json.loads(result.stdout)
     except ValueError:
@@ -98,33 +107,33 @@ def read_lines(path: str) -> list[dict]:
 
 def build(args) -> int:
     if os.path.exists(args.out):
-        print(f"FAIL: {args.out} exists")
+        print(shown(f"FAIL: {args.out} exists"))
         return 1
     root = os.path.abspath(args.out)
     evidence = os.path.join(root, "evidence")
     os.makedirs(evidence, mode=0o700)
     os.chmod(root, 0o700)
-    verify_args = [os.path.join("evidence", "chain.jsonl")]
+    verify_args = [os.path.join(evidence, "chain.jsonl")]
     copy_in(args.export, evidence, "chain.jsonl")
     if args.tenant:
         verify_args += ["--tenant", args.tenant]
     for i, path in enumerate(args.checkpoints, 1):
         name = f"checkpoints-{i}.json"
         copy_in(path, evidence, name)
-        verify_args += ["--checkpoints", os.path.join("evidence", name)]
+        verify_args += ["--checkpoints", os.path.join(evidence, name)]
     for i, path in enumerate(args.pubkey, 1):
         name = f"pubkey-{i}" + (".json" if path.endswith(".json") else ".pem")
         copy_in(path, evidence, name)
-        verify_args += ["--pubkey", os.path.join("evidence", name)]
+        verify_args += ["--pubkey", os.path.join(evidence, name)]
     if args.tsa_ca:
         copy_in(args.tsa_ca, evidence, "tsa-ca.pem")
-        verify_args += ["--tsa-ca", os.path.join("evidence", "tsa-ca.pem")]
+        verify_args += ["--tsa-ca", os.path.join(evidence, "tsa-ca.pem")]
     if args.tsa_untrusted:
         copy_in(args.tsa_untrusted, evidence, "tsa-untrusted.pem")
-        verify_args += ["--tsa-untrusted", os.path.join("evidence", "tsa-untrusted.pem")]
+        verify_args += ["--tsa-untrusted", os.path.join(evidence, "tsa-untrusted.pem")]
     verify_args += range_args(args)
     rows = read_lines(os.path.join(evidence, "chain.jsonl"))
-    result = run_verifier(root, verify_args)
+    result = run_verifier(verify_args)
     write_tokens(rows, evidence)
     with open(os.path.join(root, "verification.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, sort_keys=True)
@@ -152,7 +161,7 @@ def build(args) -> int:
         with zipfile.ZipFile(root + ".zip", "w", zipfile.ZIP_DEFLATED) as z:
             for rel in files(root) + ["manifest.json", "SHA256SUMS"]:
                 z.write(os.path.join(root, rel), os.path.join(os.path.basename(root), rel))
-    print(f"{manifest['verdict'].upper()}: pack written to {root}")
+    print(shown(f"{manifest['verdict'].upper()}: pack written to {root}"))
     return STATUS.get(manifest["verdict"], 1)
 
 
@@ -186,11 +195,16 @@ def write_tokens(rows: list[dict], evidence: str) -> None:
                 f.write(der)
 
 
+@functools.cache
 def verifier_module():
     spec = importlib.util.spec_from_file_location("verify_chain", VERIFIER)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def shown(text) -> str:
+    return verifier_module().shown(text)
 
 
 def ca_fingerprints(path: str) -> list[str]:
@@ -222,9 +236,9 @@ def trust(root: str, args, listed: dict) -> tuple[list[str], list[str]]:
         notes.append("WARNING: the pack's TSA CA is unreadable; only yours was used")
     kept = sorted((rel for rel in listed if re.fullmatch(r"evidence/checkpoints-[0-9]+\.json", rel)),
                   key=lambda rel: int(re.findall(r"[0-9]+", rel)[0]))
-    verify_args = ["evidence/chain.jsonl"]
+    verify_args = [os.path.join(root, "evidence", "chain.jsonl")]
     for rel in kept:
-        verify_args += ["--checkpoints", rel]
+        verify_args += ["--checkpoints", os.path.join(root, rel)]
     for path in args.pubkey:
         verify_args += ["--pubkey", os.path.abspath(path)]
     verify_args += ["--tsa-ca", os.path.abspath(args.tsa_ca)]
@@ -236,7 +250,12 @@ def trust(root: str, args, listed: dict) -> tuple[list[str], list[str]]:
 
 
 def range_args(args) -> list[str]:
-    return (["--anchor", args.anchor] if args.anchor else []) + (["--full"] if args.full else [])
+    return (
+        (["--anchor", args.anchor] if args.anchor else [])
+        + (["--full"] if args.full else [])
+        + (["--allow-redacted", str(args.allow_redacted)] if args.allow_redacted else [])
+        + (["--openssl", os.path.abspath(args.openssl)] if args.openssl else [])
+    )
 
 
 def check(args) -> int:
@@ -245,13 +264,13 @@ def check(args) -> int:
         with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
             manifest = json.load(f)
     except (OSError, ValueError) as err:
-        print(f"FAIL: no readable manifest: {err}")
+        print(shown(f"FAIL: no readable manifest: {err}"))
         return 1
     problems = []
     try:
         listed = {e["path"]: e["sha256"] for e in manifest["files"]}
     except (KeyError, TypeError) as err:
-        print(f"FAIL: the manifest has no file list: {err}")
+        print(shown(f"FAIL: the manifest has no file list: {err}"))
         return 1
     present = files(root)
     for rel, digest in sorted(listed.items()):
@@ -268,26 +287,26 @@ def check(args) -> int:
     try:
         verify_args, notes = trust(root, args, listed)
     except (OSError, ValueError) as err:
-        print(f"FAIL: your keys or TSA CA: {err}")
+        print(shown(f"FAIL: your keys or TSA CA: {err}"))
         return 1
     for line in notes:
-        print(line)
+        print(shown(line))
     if manifest.get("verifier_sha256") != sha256(VERIFIER):
         print("NOTE: this verify_chain.py is not the one that built the pack")
-    result = run_verifier(root, verify_args)
+    result = run_verifier(verify_args)
     verdict = result.get("verdict", "fail")
     if verdict != manifest.get("verdict"):
         line = f"verifier now says {verdict}, the manifest says {manifest.get('verdict')}"
         if problems:
             problems.append(line)
         else:
-            print(f"NOTE: {line}")
+            print(shown(f"NOTE: {line}"))
     for line in problems:
-        print(f"FAIL: {line}")
+        print(shown(f"FAIL: {line}"))
     if problems:
         print("VERDICT: FAIL, the pack was changed after it was built")
         return 1
-    print(f"VERDICT: {verdict.upper()}, pack intact, {len(listed)} files match the manifest")
+    print(shown(f"VERDICT: {verdict.upper()}, pack intact, {len(listed)} files match the manifest"))
     return STATUS.get(verdict, 1)
 
 
@@ -476,6 +495,8 @@ def main() -> int:
     b.add_argument("--tenant")
     b.add_argument("--anchor", metavar="SEQ:HASH", help="passed to verify_chain.py, for a range export")
     b.add_argument("--full", action="store_true", help="passed to verify_chain.py: refuse redacted lines")
+    b.add_argument("--allow-redacted", type=int, default=0, metavar="N", help="passed to verify_chain.py")
+    b.add_argument("--openssl", metavar="PATH", help="passed to verify_chain.py")
     b.add_argument("--zip", action="store_true")
     c = sub.add_parser("check", help="check a pack against your own keys and TSA CA")
     c.add_argument("dir")
@@ -486,7 +507,12 @@ def main() -> int:
     c.add_argument("--tenant", help="every event must belong to this tenant")
     c.add_argument("--anchor", metavar="SEQ:HASH", help="your anchor for a range export, as verify_chain.py takes it")
     c.add_argument("--full", action="store_true", help="refuse redacted lines, as verify_chain.py does")
+    c.add_argument("--allow-redacted", type=int, default=0, metavar="N",
+                   help="accept up to N redacted lines, as verify_chain.py does")
+    c.add_argument("--openssl", metavar="PATH", help="the openssl to run, as verify_chain.py takes it")
     args = parser.parse_args()
+    if os.name == "nt":
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     return build(args) if args.command == "build" else check(args)
 
 

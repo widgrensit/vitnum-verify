@@ -116,9 +116,12 @@ checkpoints at its sequence number. Nothing about what it stands for is
 checked: not its content, not its tenant, not which AI system it came
 from. So a server could show an event of the key's own AI systems as
 redacted, with its true hashes, and the export would still pass. A
-verifier must report how many redacted lines it accepted, and must offer
-to refuse them all (`verify_chain.py --full`) for a key that covers every
-AI system.
+verifier must report how many redacted lines it read, must give no
+verdict better than INCOMPLETE for an export that holds any unless the
+auditor accepts that many (`verify_chain.py --allow-redacted N`), and must
+offer to refuse them all (`verify_chain.py --full`) for a key that covers
+every AI system. Only an HTTP export holds redacted lines: a file export
+that holds one is refused.
 
 ### 4.3 Trailer
 
@@ -139,19 +142,26 @@ An HTTP export ends with:
 |---|---|
 | `tenant_id` | the tenant's UUID |
 | `count` | the number of event lines, redacted ones included |
-| `checkpoints` | the number of checkpoint lines; absent counts as 0 |
+| `checkpoints` | the number of checkpoint lines |
 | `from_seq`, `to_seq` | the first and last sequence numbers of the range, bounded by the head when the export started; an empty chain gives 1 and 0 |
 | `anchor` | `null` when the range starts at 1, otherwise `{"sequence_num": S - 1, "event_hash": "<hex>"}`, where `S` is the first exported event's `sequence_num` and the hash its stored `prev_hash` |
 | `redacted` | the number of redacted lines |
 
 `count`, `checkpoints`, `from_seq`, `to_seq` and `redacted` are JSON
-integers: `true` or `1.0` is the wrong type. A verifier may ignore other
-trailer keys; version 1 defines none.
+integers: `true` or `1.0` is the wrong type. A trailer holds exactly the
+keys of one of the two shapes; one with a key missing or extra is refused.
+Its shape says which export it ends, and so which lines may come before
+it: checkpoint lines only in a file export, redacted lines only in an
+HTTP export.
 
-The trailer is not signed, and the `anchor` in it is the server's word:
-a range that starts after 1 is checked from an anchor the verifier is
-given by someone who holds it (a checkpoint or receipt, section 5.3), and
-the trailer's `anchor` must be that one.
+The trailer is not signed. It catches an export cut short by accident,
+such as a download that stopped, not one cut or stripped on purpose:
+whoever removes lines can rewrite the trailer to match. Only a checkpoint
+or receipt the auditor holds independently of the export catches that
+(sections 5.3 and 7). The `anchor` in it is the server's word too: a
+range that starts after 1 is checked from an anchor the verifier is given
+by someone who holds it (a checkpoint or receipt, section 5.3), and the
+trailer's `anchor` must be that one.
 
 ### 4.4 Error line
 
@@ -175,25 +185,30 @@ redacted line, a duplicate key in any object, a value of the wrong JSON
 type, `NaN` or `Infinity`, a line after the trailer, a checkpoint line
 after an event line, an error line, no trailer, and a trailer:
 
+0. that does not hold exactly the keys of a file export's or an HTTP
+   export's trailer (section 4.3), or that follows a line its shape does
+   not allow: a redacted line before a file export's trailer, a
+   checkpoint line before an HTTP export's;
 1. whose `count` is not the number of event lines, redacted lines
    included;
-2. whose `checkpoints` is not the number of checkpoint lines, whether or
-   not the verifier was asked to check checkpoints (an absent
-   `checkpoints` counts as 0, so an export with checkpoint lines must
-   state it, and one stripped of them fails);
+2. of a file export, whose `checkpoints` is not the number of checkpoint
+   lines, whether or not the verifier was asked to check checkpoints;
 3. whose `from_seq` is not the first event's `sequence_num`, or `to_seq`
    not the last one's, when it has events;
 4. that has one of `from_seq` and `to_seq` without the other, or whose
    lines are not exactly the sequence numbers `from_seq` to `to_seq` in
    order: `count` must be `to_seq - from_seq + 1` when `to_seq >=
    from_seq >= 1`, and 0 for the empty chain (`from_seq` 1, `to_seq` 0);
-   any other range is refused. So an HTTP export stripped of its events
-   and given a `count` of 0 fails;
-5. whose `redacted` (absent counts as 0) is not the number of redacted
+   any other range is refused;
+5. of an HTTP export, whose `redacted` is not the number of redacted
    lines;
 6. whose `anchor` is not `null` and is not the anchor the verifier was
    given, or that states one when none was given;
 7. whose tenant is not the events' tenant.
+
+These rules catch an export cut short or garbled by accident. They do not
+catch lines removed on purpose, by someone who also rewrites the unsigned
+trailer to match; section 7 says what does.
 
 A checkpoint's `version` is a JSON integer too. Checkpoints are read
 before the events when a file export is made, so every checkpoint in it
@@ -343,12 +358,27 @@ your TSA CA certificates:
 3. Check the trailer.
 4. Check every checkpoint, exported and kept, as section 5.3.
 5. Check every time stamp as section 6.
-6. The verdict is OK only when every check ran and passed, FAIL when any
+6. Given pinned public keys, require at least one checkpoint, exported or
+   kept, that passes rules 3 and 4 of section 5.3: signed by a pinned key
+   and matching the chain. Without one the verdict is FAIL: anyone can
+   recompute a chain and its trailer, so nothing else ties the export to
+   vitnum. Report how many events come after the newest such checkpoint;
+   no signature covers them, only receipts you hold.
+7. The verdict is OK only when every check ran and passed, FAIL when any
    check failed, and INCOMPLETE when none failed but some could not run,
-   for want of a public key, a TSA CA or a tool. INCOMPLETE is not a pass:
-   `verify_chain.py` exits 0 for OK, 1 for FAIL and 2 for INCOMPLETE.
-   Report each check on its own: a chain that fails at event 57 with a
-   matching checkpoint at 50 shows the change came after 50.
+   for want of a public key, a TSA CA or a tool, or when the export holds
+   redacted lines the auditor did not accept (section 4.2). INCOMPLETE is
+   not a pass: `verify_chain.py` exits 0 for OK, 1 for FAIL and 2 for
+   INCOMPLETE. Report each check on its own: a chain that fails at event
+   57 with a matching checkpoint at 50 shows the change came after 50.
+
+Every value in an export is the operator's text. A verifier that prints
+one escapes its control characters, so that it cannot move the cursor or
+hide a line of the verifier's own; `verify_chain.py` and
+`evidence_pack.py` escape every character Python does not count as
+printable, as `repr` does. A verifier runs `openssl`, or any tool, from
+an absolute path it found outside the current directory, never one the
+export or pack could supply.
 
 Receipts returned by `POST /v1/events` (`sequence_num`, `event_hash`) are
 unsigned checkpoints of one event: check them as step 4 without the
@@ -376,9 +406,11 @@ checkpoints, against the recipient's own public keys and TSA CA, which it
 requires. It never uses the keys, certificates or arguments in the pack:
 whoever builds a pack chooses those, and could pack a forged export with
 a key of their own. It prints the key ids and CA fingerprints it used and
-warns when the pack's copies differ. For a pack of a range, the recipient
-passes `--anchor` (and `--full`) to `check` as to the verifier: the
-anchor is trust too, so the pack's is never used. The pack proves nothing by itself:
+warns when the pack's copies differ. It runs the verifier from a new empty
+directory, with absolute paths, so no file in the pack can stand in for a
+tool. For a pack of a range, the recipient passes `--anchor` (and `--full`
+or `--allow-redacted`) to `check` as to the verifier: the anchor is trust
+too, so the pack's is never used. The pack proves nothing by itself:
 anyone can rebuild it. Its value is that a recipient can recheck every
 claim in it from the raw files, against keys they pinned, with tools they
 trust.

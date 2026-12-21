@@ -2,19 +2,22 @@
 """Verify a vitnum chain export (JSON lines) with no Erlang and no database.
 
 Usage: verify_chain.py EXPORT.jsonl [--tenant UUID] [--receipt SEQ:HASH ...] [--head HEX]
-                       [--anchor SEQ:HASH] [--full]
+                       [--anchor SEQ:HASH] [--full] [--allow-redacted N]
                        [--pubkey KEYS ...] [--checkpoints FILE ...]
-                       [--tsa-ca PEM] [--tsa-untrusted PEM] [--max-stamp-delay SECONDS] [--json]
+                       [--tsa-ca PEM] [--tsa-untrusted PEM] [--max-stamp-delay SECONDS]
+                       [--openssl PATH] [--json]
 
 Recomputes every payload hash from the exported bytes and every event hash
 from its envelope, and checks each event links to the one before. The export
-ends with a trailer line giving the tenant, the event count and the
-number of checkpoint lines (absent counts as 0); a file without it, or
-with a different count, fails, so a truncated export, or one with its
-checkpoint lines removed, cannot pass. The trailer of GET /v1/export also
-states its range, from_seq to to_seq (1 to 0 for an empty chain), and its
-lines must be exactly that range, so one stripped of its events and given
-a count of 0 fails too. An export that ended with an {"error": ...} line
+ends with a trailer line in one of two shapes: a file export's gives the
+tenant, the event count and the number of checkpoint lines; that of
+GET /v1/export gives the tenant, the event count, its range from_seq to
+to_seq (1 to 0 for an empty chain), its anchor and the number of redacted
+lines. Any other trailer fails, as does a file without one, or whose lines
+do not match it. The trailer is not signed: it catches a file cut short by
+accident, not one stripped on purpose, since whoever strips lines can
+rewrite the trailer to match. Only a checkpoint or receipt you hold
+yourself catches that. An export that ended with an {"error": ...} line
 in place of a trailer fails. Events removed from the end before the
 export show only against a receipt you kept: pass it with --receipt.
 
@@ -25,13 +28,15 @@ range is refused, since anything can be made to link to a hash it names
 itself.
 
 A redacted line (an event of an AI system the read key does not cover)
-holds only its sequence number and hashes. Its hash cannot be recomputed,
-so it is checked only to link to the event before it and to be the one the
-next event links to; the count of such lines is reported. Nothing about
-what a redacted line stands for is checked: not its content, not which AI
-system it came from. A server could show an event of your own systems as
-redacted, with its true hashes, and the export would still pass, even
-against your receipts. With a read key that covers every AI system pass
+holds only its sequence number and hashes, and only an export of
+GET /v1/export may hold one. Its hash cannot be recomputed, so it is
+checked only to link to the event before it and to be the one the next
+event links to; the count of such lines is reported. Nothing about what a
+redacted line stands for is checked: not its content, not which AI system
+it came from. A server could show an event of your own systems as
+redacted, with its true hashes. So an export with redacted lines is at
+best INCOMPLETE, unless you accept them with --allow-redacted N, N at
+least their count. With a read key that covers every AI system pass
 --full, which refuses any redacted line.
 
 Signed checkpoints, in the export or kept by you from GET /v1/checkpoints
@@ -40,16 +45,25 @@ Signed checkpoints, in the export or kept by you from GET /v1/checkpoints
 against the chain: the event at each checkpoint's sequence number must
 have its hash, so a rewritten or cut-off chain fails against a checkpoint
 signed before. A checkpoint before a range's anchor cannot be checked
-against it and is skipped. Their RFC 3161 time stamps are checked against the TSA's CA
-(--tsa-ca) with `openssl ts -verify` at the token's genTime; signatures
-with `openssl pkeyutl`. A time stamp must also agree with its checkpoint:
-the token's genTime is the export's gen_time, no more than 5 minutes
-before signed_at and no more than --max-stamp-delay after it, so a head
-signed with a backdated signed_at fails. With --tsa-ca, a checkpoint
+against it and is skipped. Signatures are checked with `openssl pkeyutl`,
+and RFC 3161 time stamps against the TSA's CA (--tsa-ca) with `openssl ts
+-verify` at the token's genTime. A time stamp must also agree with its
+checkpoint: the token's genTime is the export's gen_time, no more than 5
+minutes before signed_at and no more than --max-stamp-delay after it, so a
+head signed with a backdated signed_at fails. With --tsa-ca, a checkpoint
 without a time stamp fails.
-Each check prints a verdict, then the whole; --json prints the same as
-JSON. docs/evidence-format.md in the vitnum-verify repository describes
-every format checked here.
+
+With --pubkey, at least one checkpoint must be signed by one of those keys
+and match the chain, or the verdict is FAIL: anyone can recompute a chain
+and its trailer. The events after the newest such checkpoint are covered
+by no signature; their number is reported.
+
+openssl is looked up on PATH, never in the current directory or a
+relative PATH entry; --openssl PATH names it. Each check prints a verdict,
+then the whole; --json prints the same as JSON. Text taken from the export
+is printed with its control characters escaped.
+docs/evidence-format.md in the vitnum-verify repository describes every
+format checked here.
 
 Take this script from the vitnum-verify repository,
 https://github.com/widgrensit/vitnum-verify; never run a copy that came
@@ -57,8 +71,8 @@ with the export it is meant to check.
 
 Exit 0 when the chain holds and every check passed (VERDICT: OK); 1 when
 any check failed (VERDICT: FAIL); 2 when none failed but some were skipped
-for want of a key, a CA or openssl (VERDICT: INCOMPLETE), which is not a
-pass. Checkpoint checks run whenever the export starts with a checkpoint
+for want of a key, a CA or openssl, or redacted lines were not accepted
+(VERDICT: INCOMPLETE), which is not a pass. Checkpoint checks run whenever the export starts with a checkpoint
 or a checkpoint option is given.
 """
 
@@ -71,7 +85,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -113,8 +126,15 @@ OPTIONAL = ("trace_id", "parent_event_id", "payload", "payload_hash", "commitmen
 HEX = ("prev_hash", "event_hash")
 MODES = ("full", "hashed", "none")
 REDACTED = {"sequence_num", "prev_hash", "event_hash", "redacted"}
+FILE_TRAILER = {"tenant_id", "count", "checkpoints"}
+HTTP_TRAILER = {"tenant_id", "count", "from_seq", "to_seq", "anchor", "redacted"}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
+
+
+def shown(text) -> str:
+    """Text from an export or pack as printed: every non-printable character escaped, as repr() does."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(text))
 
 
 def field(value: bytes) -> bytes:
@@ -301,10 +321,14 @@ def verify(
             raise ValueError(f"{where}: event hash is not the receipt {wanted}")
     if trailer is None:
         raise ValueError("no trailer line: the export is incomplete")
-    check_trailer(trailer, count, first, seq, redacted, anchor)
+    shape = trailer_shape(trailer)
     read = 0 if checkpoints is None else len(checkpoints)
-    told = trailer.get("checkpoints", 0)
-    if type(told) is not int or told != read:
+    if shape == "http" and read:
+        raise ValueError("checkpoint lines in an HTTP export")
+    if shape == "file" and redacted:
+        raise ValueError("redacted lines in a file export")
+    check_trailer(trailer, count, first, seq, redacted, anchor)
+    if shape == "file" and (type(trailer["checkpoints"]) is not int or trailer["checkpoints"] != read):
         raise ValueError(f"trailer does not match the {read} checkpoints read")
     if seen_tenant is None:
         seen_tenant = trailer.get("tenant_id")
@@ -314,8 +338,16 @@ def verify(
         raise ValueError(f"receipts for missing events: {sorted(pending)}")
     if head is not None and prev.hex() != head.lower():
         raise ValueError(f"head {prev.hex()} is not the receipt head {head}")
-    span = {"first": first, "last": seq, "redacted": redacted, "lists_checkpoints": "checkpoints" in trailer}
+    span = {"first": first, "last": seq, "redacted": redacted, "lists_checkpoints": shape == "file"}
     return seen_tenant, count, prev, span
+
+
+def trailer_shape(trailer: object) -> str:
+    if isinstance(trailer, dict) and set(trailer) == FILE_TRAILER:
+        return "file"
+    if isinstance(trailer, dict) and set(trailer) == HTTP_TRAILER:
+        return "http"
+    raise ValueError("trailer is neither a file export's nor an HTTP export's")
 
 
 def check_trailer(
@@ -337,8 +369,6 @@ def check_trailer(
         raise ValueError(f"trailer range starts at {trailer['from_seq']}, the events at {first}")
     if count > 0 and "to_seq" in trailer and trailer["to_seq"] != last:
         raise ValueError(f"trailer range ends at {trailer['to_seq']}, the events at {last}")
-    if ("from_seq" in trailer) != ("to_seq" in trailer):
-        raise ValueError("trailer has one of from_seq and to_seq without the other")
     if "from_seq" in trailer:
         low, high = trailer["from_seq"], trailer["to_seq"]
         if (low, high) == (1, 0):
@@ -380,6 +410,7 @@ def digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
+WHOLE = ("redacted", "coverage")
 CHECKPOINT_TAG = b"vitnum-checkpoint"
 CHECKPOINT_FIELDS = {
     "tenant_id",
@@ -438,6 +469,8 @@ def check_checkpoint_shape(cp) -> None:
             raise ValueError("a timestamp must hold tsa_url, gen_time and token")
         if not all(type(stamp[k]) is str for k in STAMP_FIELDS):
             raise ValueError("timestamp fields must be strings")
+        if not (stamp["tsa_url"].isascii() and stamp["tsa_url"].isprintable()):
+            raise ValueError("tsa_url must be printable ASCII")
 
 
 def anchor_of(cp: dict) -> str:
@@ -533,11 +566,35 @@ def load_kept(paths: list[str]) -> list[tuple[str, object]]:
     return kept
 
 
-def openssl(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(["openssl", *args], capture_output=True, text=True, check=False)
+def find_openssl(given: str | None) -> str | None:
+    """An absolute path to openssl: the one given, or the first on PATH outside the current directory."""
+    if given is not None:
+        path = os.path.abspath(given)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            raise ValueError(f"--openssl {given}: not an executable file")
+        return path
+    try:
+        cwd = os.path.realpath(os.getcwd())
+    except OSError:
+        cwd = None
+    names = ["openssl"]
+    if os.name == "nt":
+        names = ["openssl" + ext.lower() for ext in os.environ.get("PATHEXT", ".EXE").split(os.pathsep) if ext]
+    for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+            continue
+        for name in names:
+            path = os.path.join(entry, name)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
 
 
-def verify_signature(cp: dict, raw: bytes, tmp: str) -> bool:
+def openssl(exe: str, args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run([exe, *args], capture_output=True, text=True, check=False)
+
+
+def verify_signature(cp: dict, raw: bytes, tmp: str, exe: str) -> bool:
     der = ED25519_SPKI + raw
     pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(der).decode() + "\n-----END PUBLIC KEY-----\n"
     paths = {name: os.path.join(tmp, name) for name in ("key.pem", "msg", "sig")}
@@ -548,6 +605,7 @@ def verify_signature(cp: dict, raw: bytes, tmp: str) -> bool:
     with open(paths["sig"], "wb") as f:
         f.write(base64.b64decode(cp["signature"], validate=True))
     result = openssl(
+        exe,
         ["pkeyutl", "-verify", "-pubin", "-inkey", paths["key.pem"], "-rawin",
          "-in", paths["msg"], "-sigfile", paths["sig"]]
     )
@@ -572,21 +630,21 @@ def token_time(text: str) -> datetime.datetime | None:
                              tzinfo=datetime.timezone.utc)
 
 
-def verify_stamp(cp: dict, stamp: dict, ca: str, untrusted: str | None, max_delay: int, tmp: str):
+def verify_stamp(cp: dict, stamp: dict, ca: str, untrusted: str | None, max_delay: int, tmp: str, exe: str):
     """Returns (ok, detail, genTime): genTime only when the token verifies."""
     msg, token = os.path.join(tmp, "msg"), os.path.join(tmp, "token.der")
     with open(msg, "wb") as f:
         f.write(checkpoint_message(cp))
     with open(token, "wb") as f:
         f.write(base64.b64decode(stamp["token"], validate=True))
-    gen = token_time(openssl(["ts", "-reply", "-in", token, "-token_in", "-text"]).stdout)
+    gen = token_time(openssl(exe, ["ts", "-reply", "-in", token, "-token_in", "-text"]).stdout)
     if gen is None:
         return False, "token has no readable genTime", None
     args = ["ts", "-verify", "-data", msg, "-in", token, "-token_in", "-CAfile", ca,
             "-attime", str(int(gen.timestamp()))]
     if untrusted:
         args += ["-untrusted", untrusted]
-    result = openssl(args)
+    result = openssl(exe, args)
     if result.returncode != 0 or "Verification: OK" not in result.stdout:
         return False, "token does not verify against the TSA CA", None
     if stamp["gen_time"] != rfc3339(gen):
@@ -601,21 +659,22 @@ def verify_stamp(cp: dict, stamp: dict, ca: str, untrusted: str | None, max_dela
 
 def check_checkpoints(found: list[tuple[str, object]], tenant: str | None, span: dict,
                       marks: dict[int, bytes | None], keys: dict[str, bytes] | None, args,
-                      exported: set | None) -> list[dict]:
+                      exported: set | None, exe: str | None) -> tuple[list[dict], int | None]:
+    """The checks, and the newest checkpoint signed by a pinned key that matches the chain."""
     checks: list[dict] = []
-    have_openssl = shutil.which("openssl") is not None
+    covered: list[int] = []
     with tempfile.TemporaryDirectory() as tmp:
         for source, cp in found:
             try:
-                checks.extend(check_one(source, cp, tenant, span, marks, keys, args, exported, have_openssl, tmp))
+                checks.extend(check_one(source, cp, tenant, span, marks, keys, args, exported, exe, tmp, covered))
             except Exception as err:  # noqa: BLE001 - an unreadable checkpoint is a FAIL
                 seq = cp.get("sequence_num") if isinstance(cp, dict) else None
                 checks.append({"check": "checkpoint", "source": source, "sequence_num": seq, "status": "fail",
                                "detail": str(err)})
-    return checks
+    return checks, max(covered, default=None)
 
 
-def check_one(source, cp, tenant, span, marks, keys, args, exported, have_openssl, tmp):
+def check_one(source, cp, tenant, span, marks, keys, args, exported, exe, tmp, covered):
     seq = cp.get("sequence_num") if isinstance(cp, dict) else None
     base = {"check": "checkpoint", "source": source, "sequence_num": seq}
     try:
@@ -631,9 +690,9 @@ def check_one(source, cp, tenant, span, marks, keys, args, exported, have_openss
         sig = ("skip", "no --pubkey given")
     elif cp["key_id"] not in keys:
         sig = ("fail", f"key {cp['key_id']} is not among the --pubkey keys")
-    elif not have_openssl:
+    elif exe is None:
         sig = ("skip", "openssl not found")
-    elif verify_signature(cp, keys[cp["key_id"]][0], tmp):
+    elif verify_signature(cp, keys[cp["key_id"]][0], tmp, exe):
         sig = ("ok", f"signed by key {cp['key_id']} at {cp['signed_at']}")
     else:
         sig = ("fail", f"signature does not verify with key {cp['key_id']}")
@@ -651,13 +710,15 @@ def check_one(source, cp, tenant, span, marks, keys, args, exported, have_openss
     else:
         match = ("ok", "matches the chain")
     out.append({**base, "check": "chain_match", "status": match[0], "detail": match[1]})
-    stamps = check_stamps(base, cp, args, have_openssl, tmp)
+    stamps = check_stamps(base, cp, args, exe, tmp)
     out.extend(stamps)
     retired = keys[cp["key_id"]][1] if sig[0] == "ok" else None
     if retired is not None:
         out.append(check_retired(base, cp, retired, stamps, args))
         if out[-1]["status"] != "ok":
             signature.pop("anchor")
+    if "anchor" in signature and sig[0] == "ok" and match[0] == "ok":
+        covered.append(cp["sequence_num"])
     return out
 
 
@@ -676,16 +737,17 @@ def check_retired(base: dict, cp: dict, retired: datetime.datetime, stamps: list
     return {**check, "status": "ok", "detail": f"time-stamped {rfc3339(gens[0])}, before {when}"}
 
 
-def check_stamps(base: dict, cp: dict, args, have_openssl: bool, tmp: str) -> list[dict]:
+def check_stamps(base: dict, cp: dict, args, exe: str | None, tmp: str) -> list[dict]:
     out = []
     for stamp in cp["timestamps"]:
         st = {**base, "check": "timestamp", "tsa_url": stamp["tsa_url"]}
         if args.tsa_ca is None:
             out.append({**st, "status": "skip", "detail": "no --tsa-ca given"})
-        elif not have_openssl:
+        elif exe is None:
             out.append({**st, "status": "skip", "detail": "openssl not found"})
         else:
-            good, detail, gen = verify_stamp(cp, stamp, args.tsa_ca, args.tsa_untrusted, args.max_stamp_delay, tmp)
+            good, detail, gen = verify_stamp(cp, stamp, args.tsa_ca, args.tsa_untrusted, args.max_stamp_delay, tmp,
+                                             exe)
             out.append({**st, "status": "ok" if good else "fail", "detail": detail,
                         "gen_time": rfc3339(gen) if gen else None})
     if args.tsa_ca is not None and not cp["timestamps"]:
@@ -703,13 +765,16 @@ def report(chain: dict, checks: list[dict], as_json: bool) -> int:
         result = {"verdict": verdict, "chain": chain, "checks": checks, "anchors": anchors(checks)}
         print(json.dumps(result, indent=2, sort_keys=True))
         return status
-    print(chain["line"])
+    print(shown(chain["line"]))
     for c in checks:
+        if c["check"] in WHOLE:
+            print(shown(f"{c['status'].upper()}: {c['check']}: {c['detail']}"))
+            continue
         where = f"checkpoint {c['sequence_num']} ({c['source']})"
         what = c["check"] + (f" {c['tsa_url']}" if "tsa_url" in c else "")
-        print(f"{c['status'].upper()}: {where} {what}: {c['detail']}")
+        print(shown(f"{c['status'].upper()}: {where} {what}: {c['detail']}"))
     for a in anchors(checks):
-        print(f"ANCHOR: {a}")
+        print(shown(f"ANCHOR: {a}"))
     total = len(checks) + 1
     if failed:
         print(f"VERDICT: FAIL, {len(failed)} of {total} checks failed")
@@ -720,11 +785,41 @@ def report(chain: dict, checks: list[dict], as_json: bool) -> int:
     return status
 
 
+def whole_checks(args, keys: dict | None, span: dict, covered: int | None, checks: list[dict]) -> list[dict]:
+    """What the export as a whole lacks: content behind redacted lines, and a signature over the chain."""
+    out = []
+    n = span["redacted"]
+    if n:
+        accepted = n <= args.allow_redacted
+        detail = f"{n} redacted events: content and AI system not checked"
+        if accepted:
+            detail += f", accepted by --allow-redacted {args.allow_redacted}"
+        else:
+            detail += f"; --allow-redacted {n} accepts them"
+        out.append({"check": "redacted", "source": "export", "sequence_num": None, "redacted": n,
+                    "status": "ok" if accepted else "skip", "detail": detail})
+    if keys is None and args.tsa_ca is None:
+        return out
+    base = {"check": "coverage", "source": "export", "sequence_num": covered}
+    if covered is not None:
+        later = span["last"] - covered
+        out.append({**base, "status": "ok", "uncovered": later,
+                    "detail": f"checkpoint {covered} is signed by a --pubkey key and matches the chain; "
+                    f"{later} events after it are covered by no signature"})
+    elif keys is None or any(c["check"] in ("signature", "retired_key") and c["status"] == "skip" for c in checks):
+        out.append({**base, "status": "skip", "uncovered": None,
+                    "detail": "no checkpoint signature could be fully checked, so none covers the chain"})
+    else:
+        out.append({**base, "status": "fail", "uncovered": None,
+                    "detail": "no checkpoint signed by a --pubkey key matches the chain"})
+    return out
+
+
 def checkpoint_main(args) -> int:
     found: list = []
     marks: dict[int, bytes | None] = {}
     chain = {"check": "chain"}
-    span = {"last": sys.maxsize, "lists_checkpoints": True}
+    span = {"last": sys.maxsize, "lists_checkpoints": True, "redacted": 0}
     tenant = args.tenant
     args.anchor_seq = 0
     try:
@@ -732,6 +827,7 @@ def checkpoint_main(args) -> int:
         args.anchor_seq = anchor[0] if anchor else 0
         kept = load_kept(args.checkpoints)
         keys = load_pubkeys(args.pubkey) if args.pubkey else None
+        exe = find_openssl(args.openssl)
         for _, cp in kept:
             if isinstance(cp, dict) and type(cp.get("sequence_num")) is int:
                 marks.setdefault(cp["sequence_num"], None)
@@ -743,7 +839,7 @@ def checkpoint_main(args) -> int:
         with open(args.export, encoding="utf-8") as f:
             tenant, count, head, span = verify(f, args.tenant, args.head, receipts, found, marks,
                                               anchor=anchor, full=args.full)
-        chain.update(status="ok", tenant_id=tenant, count=count, head=head.hex(),
+        chain.update(status="ok", tenant_id=tenant, count=count, head=head.hex(), redacted=span["redacted"],
                      line=f"OK: {count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}")
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
         chain.update(status="fail", detail=str(err), line=f"FAIL: {err}")
@@ -751,10 +847,12 @@ def checkpoint_main(args) -> int:
     if span["lists_checkpoints"]:
         exported = {(cp.get("sequence_num"), cp.get("signature")) for cp in found if isinstance(cp, dict)}
     sources = [("export", cp) for cp in found] + kept
-    checks = check_checkpoints(sources, tenant, span, marks, keys, args, exported)
+    checks, covered = check_checkpoints(sources, tenant, span, marks, keys, args, exported, exe)
     if tenant is None:
         for c in checks:
             c.pop("anchor", None)
+    if chain["status"] == "ok":
+        checks += whole_checks(args, keys, span, covered, checks)
     return report(chain, checks, args.json)
 
 
@@ -779,7 +877,8 @@ def add_checkpoint_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="KEYS",
         help="Ed25519 public keys to check checkpoint signatures with: PEM, or the JSON "
-        "of /.well-known/vitnum-checkpoint-keys; repeat for several files",
+        "of /.well-known/vitnum-checkpoint-keys; repeat for several files. At least one checkpoint must "
+        "then be signed by one of them and match the chain",
     )
     parser.add_argument(
         "--checkpoints",
@@ -798,6 +897,8 @@ def add_checkpoint_args(parser: argparse.ArgumentParser) -> None:
         help="a time stamp's genTime may be at most this long after the checkpoint's signed_at "
         f"(default {MAX_STAMP_DELAY}, two days)",
     )
+    parser.add_argument("--openssl", metavar="PATH", help="the openssl to run; by default the first on PATH, "
+                        "never one in the current directory")
     parser.add_argument("--json", action="store_true", help="print the verdict and every check as JSON")
 
 
@@ -840,8 +941,18 @@ def main() -> int:
         action="store_true",
         help="refuse redacted lines: every event must be recomputed",
     )
+    parser.add_argument(
+        "--allow-redacted",
+        type=int,
+        default=0,
+        metavar="N",
+        help="accept up to N redacted lines, whose content and AI system are not checked; "
+        "with more the verdict is INCOMPLETE",
+    )
     add_checkpoint_args(parser)
     args = parser.parse_args()
+    if os.name == "nt":
+        os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     if args.pubkey or args.checkpoints or args.tsa_ca or args.json or has_checkpoints(args.export):
         return checkpoint_main(args)
     try:
@@ -852,9 +963,13 @@ def main() -> int:
                 f, args.tenant, args.head, receipts, anchor=anchor, full=args.full
             )
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
-        print(f"FAIL: {err}")
+        print(shown(f"FAIL: {err}"))
         return 1
-    print(f"OK: {count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}")
+    line = f"{count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}"
+    if span["redacted"] > args.allow_redacted:
+        print(shown(f"INCOMPLETE: {line}; --allow-redacted {span['redacted']} accepts them"))
+        return 2
+    print(shown(f"OK: {line}"))
     return 0
 
 

@@ -232,20 +232,25 @@ def test_stripped_checkpoint_lines_fail_without_checkpoint_options(tmp_path):
     assert result.stdout == "FAIL: trailer does not match the 0 checkpoints read\n"
 
 
-def test_stripped_checkpoint_lines_with_count_zero_ok(tmp_path):
-    rows = [r for r in read_lines("chain.jsonl") if "checkpoint" not in r]
-    trailer(rows)["checkpoints"] = 0
-    result = verify(write_lines(tmp_path / "stripped.jsonl", rows))
-    assert result.returncode == 0, result.stdout
-    assert result.stdout.startswith("OK: 8 events")
-
-
-def test_redacted_line_ok(tmp_path):
+def test_redacted_line_incomplete(tmp_path):
     rows = read_lines("export.jsonl")
     rows[2] = redact(rows[2])
     trailer(rows)["redacted"] = 1
     result = verify(write_lines(tmp_path / "redacted.jsonl", rows))
+    assert result.returncode == 2, result.stdout
+    assert result.stdout.startswith("INCOMPLETE: 8 events")
+    assert result.stdout.endswith(
+        ", 1 redacted: content and AI system not checked; --allow-redacted 1 accepts them\n"
+    )
+
+
+def test_redacted_line_allowed_ok(tmp_path):
+    rows = read_lines("export.jsonl")
+    rows[2] = redact(rows[2])
+    trailer(rows)["redacted"] = 1
+    result = verify(write_lines(tmp_path / "redacted.jsonl", rows), "--allow-redacted", "1")
     assert result.returncode == 0, result.stdout
+    assert result.stdout.startswith("OK: 8 events")
     assert result.stdout.endswith(", 1 redacted: content and AI system not checked\n")
 
 
@@ -310,7 +315,8 @@ def test_http_trailer_ok():
         ({"redacted": 1}, "trailer does not match the 0 redacted events read"),
         ({"anchor": {"sequence_num": 0, "event_hash": "0" * 64}}, "trailer states an anchor: pass --anchor"),
         ({"count": 9}, "trailer does not match the 8 events read"),
-        ({"checkpoints": 1}, "trailer does not match the 0 checkpoints read"),
+        ({"checkpoints": 0}, "trailer is neither a file export's nor an HTTP export's"),
+        ({"version": 2}, "trailer is neither a file export's nor an HTTP export's"),
         ({"tenant_id": "0193e5a0-0000-7000-8000-000000000009"},
          "trailer tenant is not 0193e5a0-0000-7000-8000-000000000001"),
     ],
@@ -390,7 +396,7 @@ def test_http_trailer_half_a_range_fails(tmp_path, name):
     del trailer(rows)[name]
     result = verify(write_lines(tmp_path / "half.jsonl", rows))
     assert result.returncode == 1
-    assert result.stdout == "FAIL: trailer has one of from_seq and to_seq without the other\n"
+    assert result.stdout == "FAIL: trailer is neither a file export's nor an HTTP export's\n"
 
 
 def test_scoped_range_with_redacted_lines_ok(tmp_path):
@@ -398,6 +404,6 @@ def test_scoped_range_with_redacted_lines_ok(tmp_path):
     rows[0] = redact(rows[0])
     rows[2] = redact(rows[2])
     trailer(rows)["redacted"] = 2
-    result = verify(write_lines(tmp_path / "scoped.jsonl", rows), "--anchor", anchor(3))
+    result = verify(write_lines(tmp_path / "scoped.jsonl", rows), "--anchor", anchor(3), "--allow-redacted", "2")
     assert result.returncode == 0, result.stdout
     assert result.stdout.endswith(", sequences 4 to 8 after anchor 3, 2 redacted: content and AI system not checked\n")

@@ -30,10 +30,12 @@ Take the scripts from here, never from the export or pack you are checking.
 ## Requirements
 
 - Python 3.10 or later, standard library only.
-- OpenSSL 3.0 or later, as `openssl` on `PATH`. Checkpoint signatures are
-  checked with `openssl pkeyutl` (Ed25519) and time stamps with
-  `openssl ts`. Without it the chain is still checked, but those checks
-  are skipped and the verdict is at best INCOMPLETE.
+- OpenSSL 3.0 or later, as `openssl` on `PATH`, or named with `--openssl
+  PATH`. It is never taken from the current directory or a relative `PATH`
+  entry. Checkpoint signatures are checked with `openssl pkeyutl`
+  (Ed25519) and time stamps with `openssl ts`. Without it the chain is
+  still checked, but those checks are skipped and the verdict is at best
+  INCOMPLETE.
 
 ## Usage
 
@@ -69,9 +71,20 @@ those lines, such as `3:0668...98fc` in full:
     --pubkey pinned-keys.json --checkpoints kept-checkpoints.json --tsa-ca tsa-ca.pem
 ```
 
+With `--pubkey`, at least one checkpoint must be signed by a key you
+pinned and match the chain, or the verdict is FAIL. The verifier reports
+how many events come after the newest such checkpoint: no signature
+covers them, only a receipt you kept.
+
+An export read with a key scoped to some AI systems holds redacted lines,
+whose content is not checked; it is at best INCOMPLETE until you accept
+them with `--allow-redacted N`, N at least their number.
+
 `--receipt SEQ:HASH` checks an event against a receipt you kept, `--head
 HEX` the last event, and `--tenant UUID` the tenant. `--json` prints the
-verdict and every check as JSON.
+verdict and every check as JSON. Text from the export is printed with its
+control characters escaped, so it cannot rewrite the verdict on your
+terminal.
 
 Build an evidence pack, then check it as its recipient, with your own keys
 and TSA CA (`check` requires both and never uses the copies in the pack):
@@ -82,8 +95,9 @@ and TSA CA (`check` requires both and never uses the copies in the pack):
 ./evidence_pack.py check pack --pubkey my-pinned-keys.json --tsa-ca my-tsa-ca.pem
 ```
 
-For a pack of a range, pass `--anchor` (and `--full`) to both `build` and
-`check`.
+For a pack of a range, pass `--anchor` (and `--full` or `--allow-redacted`)
+to both `build` and `check`. `check` runs the verifier from an empty
+directory, so nothing in the pack is run.
 
 ## Exit codes
 
@@ -93,7 +107,7 @@ For a pack of a range, pass `--anchor` (and `--full`) to both `build` and
 |---|---|
 | 0 | OK: every check ran and passed |
 | 1 | FAIL: a check failed, or the invocation or a pack was bad |
-| 2 | INCOMPLETE: none failed, but some were skipped for want of a key, a TSA CA or openssl |
+| 2 | INCOMPLETE: none failed, but some were skipped for want of a key, a TSA CA or openssl, or redacted lines were not accepted |
 
 INCOMPLETE is not a pass.
 
@@ -107,19 +121,28 @@ INCOMPLETE is not a pass.
 - A checkpoint signed by a key you pinned, and matching the chain, finds
   both: a rewritten chain no longer has the signed hash, and a cut one no
   longer reaches the signed sequence number. When the export lists its
-  checkpoints, one you kept that it no longer lists was deleted. The
-  trailer counts the checkpoint lines, so an export stripped of them
-  fails even when checked without keys.
+  checkpoints, one you kept that it no longer lists was deleted. Events
+  after the newest signed checkpoint are covered only by receipts you
+  kept; the verifier reports how many there are.
+- The trailer, with the event count and, in a file export, the number of
+  checkpoint lines, is not signed. It catches a file cut short by
+  accident, not one stripped on purpose: whoever removes events or
+  checkpoint lines can rewrite the trailer to match. Only a checkpoint or
+  receipt you hold yourself catches that, which is why `--pubkey` needs
+  at least one signed checkpoint that matches the chain.
 - An export of `GET /v1/export` states its range in the trailer, and its
-  lines must be exactly that range, so one stripped of its events fails
-  even with its count set to 0. One that failed while it streamed ends
-  with an `{"error": ...}` line in place of the trailer, and fails.
+  lines must be exactly that range, so a download that stopped early
+  fails; a range rewritten on purpose, trailer and all, is caught only as
+  above. One that failed while it streamed ends with an `{"error": ...}`
+  line in place of the trailer, and fails.
 - A valid RFC 3161 time stamp proves the checkpoint existed at its
   `genTime`, a time the operator cannot set. The signature alone does not
   date it: whoever holds the signing key chooses `signed_at`.
 - A redacted line (an event of an AI system your read key does not cover)
   is checked only for its links, not its content or which AI system it
-  belongs to. `--full` refuses them.
+  belongs to. An export that holds any is at best INCOMPLETE unless you
+  pass `--allow-redacted N`; `--full` refuses them all. Only an HTTP
+  export may hold them.
 - Pin the public keys out of band. Whoever can change the deployment can
   change what `/.well-known/vitnum-checkpoint-keys` says.
 - An evidence pack proves nothing by itself; anyone can rebuild one. Its
@@ -234,8 +257,9 @@ pytest
 
 `tests/fixtures` holds a chain, checkpoints and exports made by
 `tests/make_fixtures.py` with a throwaway Ed25519 key and a local
-`openssl ts` TSA, both generated for these tests only. Their private keys
-are not kept; rerun the script to make new fixtures.
+`openssl ts` TSA, both generated for these tests only, and crafted exports
+that try to pass when they should not. Their private keys are not kept;
+rerun the script to make new fixtures.
 
 ## Licence
 

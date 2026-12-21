@@ -14,15 +14,15 @@ and for a `full` one. For every span vitnum rejects it prints
 
 Only metadata attributes are kept and the status message is emptied, as
 vitnum does; --capture SLUG keeps every attribute for that AI system, as
-vitnum does for a `full` system whose operator set capture_otlp_content,
+vitnum does for a `full` system whose operator turned content capture on,
 unless the span's resource sets vitnum.capture_content to anything but
 true. --canonical prints the canonical bytes instead of their hash.
 
 What only the server knows is not checked: whether the key may write for
 the AI system (system_out_of_scope, ai_system_not_found), its content mode
 (content_mode_not_allowed), event ids already stored (event_id_conflict),
-and the configured limits max_body, max_otlp_spans and max_payload
-(payload_too_large).
+and the configured limits on the request body, the spans per request and
+the payload (payload_too_large).
 
 The canonical form is described in README.md of the vitnum-verify
 repository, https://github.com/widgrensit/vitnum-verify.
@@ -409,8 +409,8 @@ def string(s: str) -> str:
 
 
 def canonical(v) -> str:
-    """vitnum_hash:canonical/1: keys sorted by their UTF-8 bytes, no
-    whitespace, OTP json strings and numbers."""
+    """vitnum's canonical JSON: keys sorted by their UTF-8 bytes, no
+    whitespace, strings and numbers as the server's JSON encoder writes them."""
     if isinstance(v, dict):
         keys = sorted(v, key=lambda k: k.encode("utf-8"))
         return "{" + ",".join(string(k) + ":" + canonical(v[k]) for k in keys) + "}"

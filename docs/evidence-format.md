@@ -74,9 +74,10 @@ cut from the end. Section 5 and 6 do.
 ## 4. Export format
 
 An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each).
-vitnum writes two kinds: a *file export* (`vitnum_chain:export/2`), always
-of the whole chain, and an *HTTP export* (`GET /v1/export`), of the whole
-chain or a range of it, for a read key. Their lines come in this order:
+vitnum writes two kinds: a *file export*, written on the vitnum host by its
+operator, always of the whole chain, and an *HTTP export*
+(`GET /v1/export`), of the whole chain or a range of it, for a read key.
+Their lines come in this order:
 
 1. zero or more checkpoint lines, `{"checkpoint": C}`, oldest first, where
    `C` is a checkpoint object (section 5); only a file export has them;
@@ -161,8 +162,8 @@ sent a failure can only be told in the body. It then ends with
 | `CODE` | Cause |
 |---|---|
 | `export_interrupted` | the database failed, or the export crashed |
-| `key_revoked` | the read key was revoked during the export (it is checked again every `export_key_check_ms`) |
-| `export_timeout` | the export ran longer than `export_max_ms` |
+| `key_revoked` | the read key was revoked during the export (it is checked again every few seconds while the export runs) |
+| `export_timeout` | the export ran longer than the configured maximum |
 
 Such an export is incomplete: a verifier must fail it, whatever came
 before.

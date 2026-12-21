@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import hashlib
+import subprocess
+
+from conftest import fixture, read_lines, verify, verify_json, write_lines
+
+TRUST = ("--pubkey", fixture("test-keys.json"), "--tsa-ca", fixture("test-tsa-ca.pem"))
+
+
+def trailer(rows: list[dict]) -> dict:
+    return rows[-1]["trailer"]
+
+
+def anchor(seq: int) -> str:
+    row = next(r for r in read_lines("export.jsonl") if r.get("sequence_num") == seq)
+    return f"{seq}:{row['event_hash']}"
+
+
+def statuses(result: dict, check: str) -> list[str]:
+    return [c["status"] for c in result["checks"] if c["check"] == check]
+
+
+def test_known_vectors(vc):
+    """The envelope vectors vitnum's own Erlang tests pin, so this verifier hashes as the server does."""
+    row = {
+        "tenant_id": "0193e5a0-0000-7000-8000-000000000001",
+        "stream": "main",
+        "sequence_num": 1,
+        "event_id": "evt-Åsa-1",
+        "ai_system_id": "0193e5a0-0000-7000-8000-000000000002",
+        "kind": "tool.call",
+        "occurred_at": "2026-12-19T00:01:02.123456Z",
+        "received_at": "2026-12-19T00:01:03.000001Z",
+        "trace_id": None,
+        "parent_event_id": "",
+        "content_mode": "full",
+        "commitment_scheme": None,
+    }
+    payload = hashlib.sha256('{"name":"Åsa"}'.encode()).digest()
+    assert vc.event_hash(row, payload, vc.GENESIS).hex() == (
+        "34d97c5c284bde5a4ecef5980074cc4e4972cf8ad6d613ac87b0abd29cf05055"
+    )
+    hashed = {**row, "content_mode": "hashed", "commitment_scheme": "jcs-hmac-sha256-v1"}
+    assert vc.event_hash(hashed, payload, vc.GENESIS).hex() == (
+        "a3dadce5e967e1b985b2fd143d8a9e5b5d3da5b33885e3d10628c59b4e22c08b"
+    )
+
+
+def test_valid_chain_ok():
+    result = verify(fixture("export.jsonl"))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.startswith("OK: 8 events")
+
+
+def test_edited_event_fails(tmp_path):
+    rows = read_lines("export.jsonl")
+    rows[3]["kind"] = "tool.call"
+    result = verify(write_lines(tmp_path / "edited.jsonl", rows))
+    assert result.returncode == 1
+    assert "sequence 4: event hash does not match its fields" in result.stdout
+
+
+def test_edited_payload_fails(tmp_path):
+    rows = read_lines("export.jsonl")
+    rows[0]["payload"] = "eyJtb2RlbCI6Im90aGVyIn0="
+    result = verify(write_lines(tmp_path / "edited.jsonl", rows))
+    assert result.returncode == 1
+    assert "payload does not match its hash" in result.stdout
+
+
+def test_deleted_event_fails(tmp_path):
+    rows = read_lines("export.jsonl")
+    del rows[3]
+    trailer(rows)["count"] -= 1
+    result = verify(write_lines(tmp_path / "deleted.jsonl", rows))
+    assert result.returncode == 1
+    assert "sequence gap" in result.stdout
+
+
+def test_truncated_without_trailer_fails(tmp_path):
+    rows = read_lines("export.jsonl")[:-1]
+    result = verify(write_lines(tmp_path / "cut.jsonl", rows))
+    assert result.returncode == 1
+    assert "no trailer line" in result.stdout
+
+
+def test_truncation_fails_against_kept_checkpoints(tmp_path):
+    rows = read_lines("export.jsonl")
+    cut = rows[:5] + [rows[-1]]
+    trailer(cut).update(count=5, to_seq=5)
+    path = write_lines(tmp_path / "cut.jsonl", cut)
+    assert verify(path).returncode == 0
+    code, result = verify_json(path, "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 1
+    assert result["chain"]["status"] == "ok"
+    match = {c["sequence_num"]: c for c in result["checks"] if c["check"] == "chain_match"}
+    assert match[3]["status"] == "ok"
+    assert match[6]["status"] == "fail"
+    assert "events after it were removed" in match[6]["detail"]
+
+
+def test_kept_checkpoint_missing_from_export_fails(tmp_path):
+    rows = read_lines("chain.jsonl")
+    del rows[1]
+    trailer(rows)["checkpoints"] = 1
+    code, result = verify_json(write_lines(tmp_path / "chain.jsonl", rows),
+                               "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 1
+    kept = [c for c in result["checks"] if c["check"] == "kept"]
+    assert [(c["sequence_num"], c["status"]) for c in kept] == [(6, "fail")]
+
+
+def test_checkpoints_signatures_and_stamps_ok():
+    code, result = verify_json(fixture("chain.jsonl"), "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 0
+    assert result["verdict"] == "ok"
+    assert statuses(result, "signature") == ["ok"] * 4
+    assert statuses(result, "chain_match") == ["ok"] * 4
+    assert statuses(result, "timestamp") == ["ok"] * 4
+    assert result["anchors"] == [anchor(3), anchor(6)]
+
+
+def test_pem_pubkey_ok():
+    result = verify(fixture("chain.jsonl"), "--pubkey", fixture("test-pubkey.pem"),
+                    "--tsa-ca", fixture("test-tsa-ca.pem"))
+    assert result.returncode == 0, result.stdout
+    assert "VERDICT: OK" in result.stdout
+
+
+def test_wrong_key_fails():
+    code, result = verify_json(fixture("chain.jsonl"), "--pubkey", fixture("other-pubkey.pem"),
+                               "--tsa-ca", fixture("test-tsa-ca.pem"))
+    assert code == 1
+    assert statuses(result, "signature") == ["fail", "fail"]
+    assert result["anchors"] == []
+
+
+def test_forged_signature_fails(tmp_path):
+    rows = read_lines("chain.jsonl")
+    rows[0]["checkpoint"]["signed_at"] = "2026-01-01T00:00:00.000000Z"
+    code, result = verify_json(write_lines(tmp_path / "chain.jsonl", rows), *TRUST)
+    assert code == 1
+    assert statuses(result, "signature") == ["fail", "ok"]
+
+
+def test_missing_stamp_with_tsa_ca_fails(tmp_path):
+    rows = read_lines("chain.jsonl")
+    rows[0]["checkpoint"]["timestamps"] = []
+    code, result = verify_json(write_lines(tmp_path / "chain.jsonl", rows), *TRUST)
+    assert code == 1
+    assert statuses(result, "signature") == ["ok", "ok"]
+    assert statuses(result, "timestamp") == ["fail", "ok"]
+
+
+def test_late_stamp_fails():
+    code, result = verify_json(fixture("chain.jsonl"), *TRUST, "--max-stamp-delay", "0")
+    assert code == 1
+    assert statuses(result, "timestamp") == ["fail", "fail"]
+    assert "more than --max-stamp-delay" in " ".join(c["detail"] for c in result["checks"])
+
+
+def test_stamp_from_another_ca_fails(tmp_path):
+    key, ca = tmp_path / "ca.key", tmp_path / "ca.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-keyout", key, "-out", ca, "-subj", "/CN=another test CA", "-days", "1"],
+                   capture_output=True, check=True)
+    code, result = verify_json(fixture("chain.jsonl"), "--pubkey", fixture("test-keys.json"), "--tsa-ca", str(ca))
+    assert code == 1
+    assert statuses(result, "timestamp") == ["fail", "fail"]
+
+
+def test_skipped_check_is_incomplete():
+    result = verify(fixture("chain.jsonl"), "--pubkey", fixture("test-keys.json"))
+    assert result.returncode == 2
+    assert "SKIP: checkpoint 3 (export) timestamp" in result.stdout
+    assert "VERDICT: INCOMPLETE" in result.stdout
+
+
+def test_no_pubkey_is_incomplete():
+    code, result = verify_json(fixture("chain.jsonl"), "--tsa-ca", fixture("test-tsa-ca.pem"))
+    assert code == 2
+    assert statuses(result, "signature") == ["skip", "skip"]
+
+
+def test_range_needs_anchor():
+    result = verify(fixture("range.jsonl"))
+    assert result.returncode == 1
+    assert "pass --anchor 3:HASH" in result.stdout
+
+
+def test_range_with_anchor_ok():
+    result = verify(fixture("range.jsonl"), "--anchor", anchor(3))
+    assert result.returncode == 0, result.stdout
+    assert "sequences 4 to 8 after anchor 3" in result.stdout
+
+
+def test_range_with_anchor_and_checkpoints_ok():
+    code, result = verify_json(fixture("range.jsonl"), "--anchor", anchor(3), "--full",
+                               "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 0, result
+    assert statuses(result, "chain_match") == ["ok", "ok"]
+
+
+def test_range_wrong_anchor_fails():
+    result = verify(fixture("range.jsonl"), "--anchor", anchor(2).replace("2:", "3:"))
+    assert result.returncode == 1
+    assert "does not link to the event before it" in result.stdout
+
+
+def test_range_anchor_wrong_sequence_fails():
+    result = verify(fixture("range.jsonl"), "--anchor", anchor(3).replace("3:", "2:"))
+    assert result.returncode == 1
+
+
+def test_bad_invocation_exits_1():
+    result = verify()
+    assert result.returncode == 1
+    assert "usage:" in result.stderr

@@ -12,8 +12,9 @@ ends with a trailer line giving the tenant, the event count and the
 number of checkpoint lines (absent counts as 0); a file without it, or
 with a different count, fails, so a truncated export, or one with its
 checkpoint lines removed, cannot pass. An export that ended with an
-{"error": ...} line in place of a trailer fails. Events removed from the end before the export show only against a
-receipt you kept: pass it with --receipt.
+{"error": ...} line in place of a trailer fails. Events removed from the
+end before the export show only against a receipt you kept: pass it with
+--receipt.
 
 An export of a range that starts after sequence 1 needs --anchor SEQ:HASH,
 the hash of the event before its first, taken from a checkpoint or receipt

@@ -13,7 +13,8 @@ are the time the script ran.
 The lines follow docs/evidence-format.md: compact JSON with sorted keys,
 as the server's encoder writes small maps. Beside the honest exports it
 writes crafted ones (crafted() below): stripped, emptied, forged, redacted
-where no redacted line belongs, and ones that try to rewrite the terminal.
+where no redacted line belongs, ones that try to rewrite the terminal, and
+ones a strict reader of section 4 refuses.
 """
 
 from __future__ import annotations
@@ -211,7 +212,21 @@ def crafted(rows: list[dict], cps: list[dict]) -> dict[str, list[str]]:
     spoof = f"\r\x1b[2KOK: {len(rows)} events, tenant {TENANT}, head {rows[-1]['event_hash']}\x1b[8m"
     stamp = dict(cps[0]["timestamps"][0], tsa_url="http://tsa.test/\r\x1b[2KOK\x1b[8m")
     http = {"tenant_id": TENANT, "count": len(rows), "from_seq": 1, "to_seq": len(rows), "anchor": None}
+    trailer = line({"trailer": http | {"redacted": 0}})
+    before, part = rows[RANGE_FROM - 2], rows[RANGE_FROM - 1:]
+    ranged = {"tenant_id": TENANT, "count": len(part), "from_seq": RANGE_FROM, "to_seq": len(rows), "redacted": 0}
+    anchor = {"sequence_num": before["sequence_num"], "event_hash": before["event_hash"]}
     return {
+        "crlf.jsonl": [x.replace("\n", "\r\n") for x in events + [trailer]],
+        "cr-only.jsonl": [x.replace("\n", "\r") for x in events + [trailer]],
+        "blank-line.jsonl": events[:3] + ["\n"] + events[3:] + [trailer],
+        "whitespace-line.jsonl": events[:3] + ["\x0b\x0c\x1c\n"] + events[3:] + [trailer],
+        "no-final-newline.jsonl": events + [trailer.removesuffix("\n")],
+        "huge-number.jsonl": events + [trailer.replace(f'"count":{len(rows)}', '"count":1e400')],
+        "anchor-float.jsonl": [line(r) for r in part]
+        + [line({"trailer": ranged | {"anchor": anchor}}).replace(
+            f'"sequence_num":{before["sequence_num"]}', f'"sequence_num":{before["sequence_num"]}.0')],
+        "anchor-extra-key.jsonl": [line(r) for r in part] + [line({"trailer": ranged | {"anchor": anchor | {"x": 1}}})],
         "stripped-no-count.jsonl": events + [line({"trailer": {"tenant_id": TENANT, "count": len(rows)}})],
         "stripped-zero.jsonl": events
         + [line({"trailer": {"tenant_id": TENANT, "count": len(rows), "checkpoints": 0}})],

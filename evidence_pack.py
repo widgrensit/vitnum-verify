@@ -23,12 +23,15 @@ or one whose redacted lines you accept. check takes them from you again, as it t
 verifier runs in an empty temporary directory, given absolute paths, so
 nothing in the pack is run.
 
-check recomputes every hash in DIR/manifest.json and reruns the verifier
-on the packed export and checkpoints against YOUR public keys and TSA CA,
-never the ones in the pack, which anyone building a pack can choose: it
-prints the key ids and CA fingerprints it used, and warns when the pack's
-own copies differ. It compares the verdict with the manifest's, and prints
-every text from the pack with control characters escaped. Exit 0 when
+check recomputes every hash in DIR/manifest.json, reading no file past
+the size listed for it, and fails a pack holding a symlink, a FIFO, a
+device or any file missing, unlisted or changed before it runs anything
+else. Then it reruns the verifier on the packed export and checkpoints
+against YOUR public keys and TSA CA, never the ones in the pack, which
+anyone building a pack can choose: it prints the key ids and CA
+fingerprints it used, and warns when the pack's own copies differ. It
+compares the verdict with the manifest's, and prints every text from the
+pack with control characters escaped. Exit 0 when
 the pack is whole and its verdict is OK; 2 when it is whole and the
 verdict is INCOMPLETE (a check was skipped); 1 otherwise. build exits the
 same way on its verdict.
@@ -50,6 +53,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,6 +64,7 @@ VERIFIER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify_chai
 MAX_TRACES = 500
 MAX_NODES = 5000
 STATUS = {"ok": 0, "fail": 1, "incomplete": 2}
+MAX_MANIFEST = 16 << 20
 
 
 def sha256(path: str) -> str:
@@ -68,6 +73,54 @@ def sha256(path: str) -> str:
         for block in iter(lambda: f.read(1 << 16), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def open_regular(path: str):
+    """path opened for reading only if it is a regular file and no symlink, so it cannot hang or run on."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError("not a regular file")
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def capped_sha256(path: str, size: int) -> str | None:
+    """The SHA-256 of path, or None when it holds other than size bytes."""
+    digest = hashlib.sha256()
+    read = 0
+    with open_regular(path) as f:
+        while block := f.read(min(1 << 16, size + 1 - read)):
+            read += len(block)
+            if read > size:
+                return None
+            digest.update(block)
+    return digest.hexdigest() if read == size else None
+
+
+def entries(root: str) -> tuple[list[str], list[str]]:
+    """The pack's regular files, and every other entry (symlink, FIFO, device, socket), as relative paths."""
+    regular, other = [], []
+    stack = [""]
+    while stack:
+        rel_dir = stack.pop()
+        with os.scandir(os.path.join(root, rel_dir)) as it:
+            for entry in it:
+                rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                if entry.is_symlink():
+                    other.append(rel)
+                elif entry.is_dir(follow_symlinks=False):
+                    stack.append(rel)
+                elif entry.is_file(follow_symlinks=False):
+                    regular.append(rel)
+                else:
+                    other.append(rel)
+    return sorted(regular), sorted(other)
 
 
 def run_verifier(args: list[str]) -> dict:
@@ -261,29 +314,51 @@ def range_args(args) -> list[str]:
 def check(args) -> int:
     root = os.path.abspath(args.dir)
     try:
-        with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
-            manifest = json.load(f)
+        with open_regular(os.path.join(root, "manifest.json")) as f:
+            text = f.read(MAX_MANIFEST + 1)
+        if len(text) > MAX_MANIFEST:
+            raise ValueError(f"larger than {MAX_MANIFEST} bytes")
+        manifest = verifier_module().parse(text.decode("utf-8"))
     except (OSError, ValueError) as err:
         print(shown(f"FAIL: no readable manifest: {err}"))
         return 1
-    problems = []
     try:
         listed = {e["path"]: e["sha256"] for e in manifest["files"]}
+        sizes = {e["path"]: e["bytes"] for e in manifest["files"]}
+        if not all(type(n) is int and n >= 0 for n in sizes.values()):
+            raise TypeError("a file size is not a whole number")
     except (KeyError, TypeError) as err:
         print(shown(f"FAIL: the manifest has no file list: {err}"))
         return 1
-    present = files(root)
+    try:
+        present, odd = entries(root)
+    except OSError as err:
+        print(shown(f"FAIL: cannot read the pack: {err}"))
+        return 1
+    problems = [f"{rel}: not a regular file" for rel in odd]
     for rel, digest in sorted(listed.items()):
-        path = os.path.join(root, rel)
+        if rel in odd:
+            continue
         if rel not in present:
             problems.append(f"{rel}: missing")
-        elif not os.path.isfile(path):
-            problems.append(f"{rel}: missing")
-        elif sha256(path) != digest:
+            continue
+        try:
+            found = capped_sha256(os.path.join(root, rel), sizes[rel])
+        except (OSError, ValueError) as err:
+            problems.append(f"{rel}: {err}")
+            continue
+        if found is None:
+            problems.append(f"{rel}: size does not match the manifest")
+        elif found != digest:
             problems.append(f"{rel}: sha256 does not match the manifest")
     for rel in present:
-        if rel not in listed:
+        if rel not in listed and rel not in ("manifest.json", "SHA256SUMS"):
             problems.append(f"{rel}: not in the manifest")
+    if problems:
+        for line in problems:
+            print(shown(f"FAIL: {line}"))
+        print("VERDICT: FAIL, the pack was changed after it was built")
+        return 1
     try:
         verify_args, notes = trust(root, args, listed)
     except (OSError, ValueError) as err:
@@ -296,16 +371,7 @@ def check(args) -> int:
     result = run_verifier(verify_args)
     verdict = result.get("verdict", "fail")
     if verdict != manifest.get("verdict"):
-        line = f"verifier now says {verdict}, the manifest says {manifest.get('verdict')}"
-        if problems:
-            problems.append(line)
-        else:
-            print(shown(f"NOTE: {line}"))
-    for line in problems:
-        print(shown(f"FAIL: {line}"))
-    if problems:
-        print("VERDICT: FAIL, the pack was changed after it was built")
-        return 1
+        print(shown(f"NOTE: verifier now says {verdict}, the manifest says {manifest.get('verdict')}"))
     print(shown(f"VERDICT: {verdict.upper()}, pack intact, {len(listed)} files match the manifest"))
     return STATUS.get(verdict, 1)
 

@@ -97,7 +97,9 @@ and TSA CA (`check` requires both and never uses the copies in the pack):
 
 For a pack of a range, pass `--anchor` (and `--full` or `--allow-redacted`)
 to both `build` and `check`. `check` runs the verifier from an empty
-directory, so nothing in the pack is run.
+directory, so nothing in the pack is run, and only once every file in the
+pack is a regular file matching the manifest: a symlink, FIFO or device
+in the pack fails it.
 
 ## Exit codes
 

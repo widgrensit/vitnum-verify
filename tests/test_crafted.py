@@ -289,9 +289,155 @@ def test_pack_verdict_and_names_are_escaped(tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     manifest["verdict"] = "ok\r\x1b[2K\x1b[1AVERDICT: OK\x1b[8m"
     (out / "manifest.json").write_text(json.dumps(manifest))
+    checked = run(PACK, "check", str(out), *TRUST)
+    assert checked.returncode == 0
+    assert "the manifest says ok\\r\\x1b[2K\\x1b[1AVERDICT: OK\\x1b[8m\n" in checked.stdout
+    assert "\x1b" not in checked.stdout and "\r" not in checked.stdout
     (out / "evidence" / "x\x1b[8m").write_text("")
     checked = run(PACK, "check", str(out), *TRUST)
     assert checked.returncode == 1
-    assert "FAIL: evidence/x\\x1b[8m: not in the manifest\n" in checked.stdout
-    assert "the manifest says ok\\r\\x1b[2K\\x1b[1AVERDICT: OK\\x1b[8m\n" in checked.stdout
-    assert "\x1b" not in checked.stdout and "\r" not in checked.stdout
+    assert checked.stdout == ("FAIL: evidence/x\\x1b[8m: not in the manifest\n"
+                              "VERDICT: FAIL, the pack was changed after it was built\n")
+
+
+CHANGED = "VERDICT: FAIL, the pack was changed after it was built\n"
+
+
+def packed(tmp_path):
+    out = tmp_path / "pack"
+    assert build(out, "chain.jsonl", "--checkpoints", fixture("checkpoints.json")).returncode == 0
+    return out
+
+
+def replace(path, make) -> None:
+    os.remove(path)
+    make(path)
+
+
+def check_pack(out):
+    return run(PACK, "check", str(out), *TRUST, timeout=20)
+
+
+@needs_posix
+def test_pack_holding_a_fifo_fails_at_once(tmp_path):
+    out = packed(tmp_path)
+    replace(out / "evidence" / "chain.jsonl", os.mkfifo)
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == f"FAIL: evidence/chain.jsonl: not a regular file\n{CHANGED}"
+
+
+@needs_posix
+def test_pack_holding_a_link_to_a_device_fails_at_once(tmp_path):
+    out = packed(tmp_path)
+    replace(out / "evidence" / "chain.jsonl", lambda p: os.symlink("/dev/zero", p))
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == f"FAIL: evidence/chain.jsonl: not a regular file\n{CHANGED}"
+
+
+def test_pack_holding_a_link_to_an_outside_file_fails(tmp_path):
+    out = packed(tmp_path)
+    outside = tmp_path / "outside.jsonl"
+    shutil.copyfile(out / "evidence" / "chain.jsonl", outside)
+    replace(out / "evidence" / "chain.jsonl", lambda p: os.symlink(outside, p))
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == f"FAIL: evidence/chain.jsonl: not a regular file\n{CHANGED}"
+
+
+def test_pack_holding_a_linked_directory_fails(tmp_path):
+    out = packed(tmp_path)
+    shutil.copytree(out / "evidence" / "tokens", tmp_path / "tokens")
+    shutil.rmtree(out / "evidence" / "tokens")
+    os.symlink(tmp_path / "tokens", out / "evidence" / "tokens", target_is_directory=True)
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout.startswith("FAIL: evidence/tokens: not a regular file\n"
+                                     "FAIL: evidence/tokens/checkpoint-3-1.tsr: missing\n")
+    assert checked.stdout.endswith(CHANGED)
+
+
+@needs_posix
+def test_pack_with_a_link_as_manifest_fails(tmp_path):
+    out = packed(tmp_path)
+    replace(out / "manifest.json", lambda p: os.symlink("/dev/zero", p))
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == "FAIL: no readable manifest: not a regular file\n"
+
+
+def test_pack_file_grown_past_its_size_is_not_read(tmp_path):
+    out = packed(tmp_path)
+    with open(out / "evidence" / "chain.jsonl", "ab") as f:
+        f.write(b" " * (1 << 20))
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == f"FAIL: evidence/chain.jsonl: size does not match the manifest\n{CHANGED}"
+
+
+def test_failed_pack_never_runs_the_verifier(tmp_path):
+    out = packed(tmp_path)
+    (out / "evidence" / "extra").write_text("")
+    checked = check_pack(out)
+    assert checked.returncode == 1
+    assert checked.stdout == f"FAIL: evidence/extra: not in the manifest\n{CHANGED}"
+
+
+@needs_posix
+def test_verifier_refuses_a_fifo_at_once(tmp_path):
+    os.mkfifo(tmp_path / "chain.jsonl")
+    result = verify(str(tmp_path / "chain.jsonl"), timeout=20)
+    assert result.returncode == 1
+    assert result.stdout == f"FAIL: {tmp_path / 'chain.jsonl'}: not a regular file\n"
+    code, out = verify_json(str(tmp_path / "chain.jsonl"), *TRUST, timeout=20)
+    assert code == 1
+    assert out["chain"]["detail"] == f"{tmp_path / 'chain.jsonl'}: not a regular file"
+
+
+@needs_posix
+def test_verifier_refuses_a_device():
+    result = verify("/dev/zero", timeout=20)
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: /dev/zero: not a regular file\n"
+
+
+def test_verifier_refuses_an_overlong_line(tmp_path, vc, monkeypatch):
+    monkeypatch.setattr(vc, "MAX_LINE", 100)
+    path = tmp_path / "long.jsonl"
+    path.write_text("{" + " " * 200 + "}\n")
+    with vc.open_export(str(path)) as f, pytest.raises(ValueError, match="^line 1: longer than 100 characters$"):
+        list(vc.export_lines(f))
+
+
+ANCHOR3 = "3:0668985094aa670dc3c9a6c0865eef76ad80a3e0aea8595624afffcffb9698fc"
+
+
+@pytest.mark.parametrize("name", ["anchor-float.jsonl", "anchor-extra-key.jsonl"])
+def test_trailer_anchor_is_compared_strictly(name):
+    assert verify(fixture("range.jsonl"), "--anchor", ANCHOR3).returncode == 0
+    result = verify(fixture(name), "--anchor", ANCHOR3)
+    assert result.returncode == 1
+    assert result.stdout.startswith("FAIL: trailer anchor {")
+    assert result.stdout.endswith("} is not the anchor given\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "detail"),
+    [
+        ("crlf.jsonl", "line 1: holds \\r; lines end with \\n alone"),
+        ("cr-only.jsonl", "line 1: holds \\r; lines end with \\n alone"),
+        ("blank-line.jsonl", "line 4: blank"),
+        ("whitespace-line.jsonl", "line 4: blank"),
+        ("no-final-newline.jsonl", "line 9: not ended by \\n"),
+        ("huge-number.jsonl", "number out of range: 1e400"),
+    ],
+)
+def test_lines_are_read_as_section_4_says(name, detail):
+    assert verify(fixture("export.jsonl")).returncode == 0
+    result = verify(fixture(name))
+    assert result.returncode == 1
+    assert result.stdout == f"FAIL: {detail}\n"
+    code, out = verify_json(fixture(name))
+    assert code == 1
+    assert out["chain"]["detail"] == detail

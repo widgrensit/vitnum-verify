@@ -63,11 +63,13 @@ def test_check_uses_recipient_keys_not_the_packs(tmp_path):
 def test_changed_pack_fails(tmp_path):
     out = tmp_path / "pack"
     assert build(out).returncode == 0
-    with open(out / "evidence" / "chain.jsonl", "a", encoding="utf-8") as f:
-        f.write("\n")
+    path = out / "evidence" / "chain.jsonl"
+    data = path.read_bytes()
+    path.write_bytes(data.replace(b'"count":8', b'"count":9'))
     checked = run(PACK, "check", str(out), *MINE)
     assert checked.returncode == 1
-    assert "evidence/chain.jsonl: sha256 does not match the manifest" in checked.stdout
+    assert checked.stdout == ("FAIL: evidence/chain.jsonl: sha256 does not match the manifest\n"
+                              "VERDICT: FAIL, the pack was changed after it was built\n")
 
 
 def test_range_pack_takes_the_anchor_from_the_recipient(tmp_path):

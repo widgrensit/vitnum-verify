@@ -10,7 +10,8 @@ the sha256 of its canonical form, which is the payload_hash vitnum stores
 for a `hashed` AI system (commitment scheme vitnum-otlp-span-sha256-v1)
 and for a `full` one. For every span vitnum rejects it prints
 "rejected <reason>" with vitnum's reason. A request vitnum refuses whole
-(400) prints the reason on stderr and exits 1.
+(400) prints the reason on stderr and exits 1, as does one larger than
+--max-body BYTES (default 1 MiB, vitnum's default max_body; 413).
 
 Only metadata attributes are kept and the status message is emptied, as
 vitnum does; --capture SLUG keeps every attribute for that AI system, as
@@ -21,8 +22,8 @@ true. --canonical prints the canonical bytes instead of their hash.
 What only the server knows is not checked: whether the key may write for
 the AI system (system_out_of_scope, ai_system_not_found), its content mode
 (content_mode_not_allowed), event ids already stored (event_id_conflict),
-and the configured limits on the request body, the spans per request and
-the payload (payload_too_large).
+and the configured limits on the spans per request and the payload
+(payload_too_large).
 
 The canonical form is described in README.md of the vitnum-verify
 repository, https://github.com/widgrensit/vitnum-verify.
@@ -33,7 +34,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import struct
 import sys
 
@@ -42,6 +45,9 @@ MAX_RESOURCE = 16384
 MAX_SCOPE = 256
 MAX_ID = 255
 MAX_DOUBLE = ((1 << 53) - 1) << 971
+MAX_BODY = 1 << 20
+MAX_DIGITS = 400
+BEYOND = 1 << 1100
 DIGITS = re.compile(r"[0-9]+")
 MISSING = object()
 
@@ -445,6 +451,14 @@ def finite(text: str) -> float:
     return f
 
 
+def bounded(text: str) -> int:
+    """A JSON integer: one too long to be in any range vitnum accepts reads as BEYOND, which is in none,
+    so its cost stays linear."""
+    if len(text) > MAX_DIGITS:
+        return -BEYOND if text.startswith("-") else BEYOND
+    return int(text)
+
+
 def constant(_name: str):
     raise Malformed("JSON")
 
@@ -472,6 +486,7 @@ def decode(data: bytes):
             data.decode("utf-8"),
             object_pairs_hook=no_duplicates,
             parse_float=finite,
+            parse_int=bounded,
             parse_constant=constant,
         )
     except (UnicodeDecodeError, ValueError):
@@ -487,16 +502,29 @@ def items(data: bytes):
     return [i for rs in listed(request, "resourceSpans") for i in resource_items(rs)]
 
 
+def read_request(path: str, limit: int) -> bytes:
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ValueError("not a regular file")
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"larger than --max-body {limit} bytes; vitnum refuses it with 413")
+    return data
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("request")
     ap.add_argument("--capture", action="append", default=[], metavar="SLUG")
     ap.add_argument("--canonical", action="store_true")
+    ap.add_argument("--max-body", type=int, default=MAX_BODY, metavar="BYTES",
+                    help=f"refuse a larger request, as vitnum does (default {MAX_BODY}, its default max_body)")
     args = ap.parse_args()
-    if hasattr(sys, "set_int_max_str_digits"):
-        sys.set_int_max_str_digits(0)
-    with open(args.request, "rb") as f:
-        data = f.read()
+    try:
+        data = read_request(args.request, args.max_body)
+    except (OSError, ValueError) as e:
+        print(f"cannot read: {e}", file=sys.stderr)
+        return 1
     try:
         found = items(data)
     except Malformed as e:

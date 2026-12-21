@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 
+import pytest
 from conftest import OTLP, run
 
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -117,3 +119,59 @@ def test_duplicate_key_exits_1(tmp_path):
     result = commit(tmp_path, '{"resourceSpans": [], "resourceSpans": []}')
     assert result.returncode == 1
     assert result.stderr == "invalid request: malformed JSON\n"
+
+
+MARK = 123454321
+
+
+def huge(field: str, digits: str) -> str:
+    body = json.dumps(request(span(**{field: MARK})))
+    return body.replace(str(MARK), digits)
+
+
+def test_body_over_max_body_exits_1(tmp_path):
+    result = commit(tmp_path, request(span()), "--max-body", "100")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "cannot read: larger than --max-body 100 bytes; vitnum refuses it with 413\n"
+
+
+def test_max_body_defaults_to_one_mebibyte(tmp_path):
+    body = json.dumps(request(span()))
+    assert commit(tmp_path, body + " " * ((1 << 20) - len(body))).returncode == 0
+    result = commit(tmp_path, body + " " * ((1 << 20) - len(body) + 1))
+    assert result.returncode == 1
+    assert result.stderr == f"cannot read: larger than --max-body {1 << 20} bytes; vitnum refuses it with 413\n"
+
+
+@pytest.mark.parametrize(
+    ("field", "digits", "reason"),
+    [
+        ("startTimeUnixNano", "9" * 900_000, "invalid_start_time"),
+        ("kind", "-" + "9" * 900_000, "invalid_kind"),
+        ("startTimeUnixNano", "1" + "0" * 400, "invalid_start_time"),
+    ],
+)
+def test_huge_integer_is_rejected_quickly(tmp_path, field, digits, reason):
+    path = tmp_path / "request.json"
+    path.write_text(huge(field, digits), encoding="utf-8")
+    result = run(OTLP, str(path), "--max-body", str(1 << 21), timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"rejected {reason}\n"
+
+
+def test_huge_integer_double_is_rejected(tmp_path):
+    body = json.dumps(request(span(attributes=[attr("gen_ai.request.temperature", {"doubleValue": MARK})])))
+    path = tmp_path / "request.json"
+    path.write_text(body.replace(str(MARK), "9" * 500_000), encoding="utf-8")
+    result = run(OTLP, str(path), timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "rejected invalid_attributes\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="makes a FIFO")
+def test_fifo_is_refused_at_once(tmp_path):
+    os.mkfifo(tmp_path / "request.json")
+    result = run(OTLP, str(tmp_path / "request.json"), timeout=10)
+    assert result.returncode == 1
+    assert result.stderr == "cannot read: not a regular file\n"

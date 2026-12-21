@@ -7,10 +7,12 @@ Usage: verify_chain.py EXPORT.jsonl [--tenant UUID] [--receipt SEQ:HASH ...] [--
                        [--tsa-ca PEM] [--tsa-untrusted PEM] [--max-stamp-delay SECONDS]
                        [--openssl PATH] [--json]
 
-Recomputes every payload hash from the exported bytes and every event hash
-from its envelope, and checks each event links to the one before. The export
-ends with a trailer line in one of two shapes: a file export's gives the
-tenant, the event count and the number of checkpoint lines; that of
+The export must be a regular file, each line ended by \\n alone, none
+blank and none over 64 Mi characters. Recomputes every payload hash from
+the exported bytes and every event hash from its envelope, and checks each
+event links to the one before. The export ends with a trailer line in one
+of two shapes: a file export's gives the tenant, the event count and the
+number of checkpoint lines; that of
 GET /v1/export gives the tenant, the event count, its range from_seq to
 to_seq (1 to 0 for an empty chain), its anchor and the number of redacted
 lines. Any other trailer fails, as does a file without one, or whose lines
@@ -85,6 +87,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -128,6 +131,8 @@ MODES = ("full", "hashed", "none")
 REDACTED = {"sequence_num", "prev_hash", "event_hash", "redacted"}
 FILE_TRAILER = {"tenant_id", "count", "checkpoints"}
 HTTP_TRAILER = {"tenant_id", "count", "from_seq", "to_seq", "anchor", "redacted"}
+ANCHOR = {"sequence_num", "event_hash"}
+MAX_LINE = 64 << 20
 HEX64 = re.compile(r"[0-9a-f]{64}")
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 
@@ -180,11 +185,48 @@ def reject_constant(name: str) -> None:
     raise ValueError(f"not JSON: {name}")
 
 
+def finite(text: str) -> float:
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise ValueError(f"number out of range: {text[:40]}")
+    return value
+
+
 def parse(raw: str) -> dict:
-    value = json.loads(raw, object_pairs_hook=strict_object, parse_constant=reject_constant)
+    value = json.loads(raw, object_pairs_hook=strict_object, parse_constant=reject_constant, parse_float=finite)
     if not isinstance(value, dict):
         raise ValueError("line is not a JSON object")
     return value
+
+
+def open_export(path: str):
+    """The export, opened only if it is a regular file: a FIFO or a device could hang or never end."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ValueError(f"{path}: not a regular file")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path}: not a regular file")
+        return os.fdopen(fd, encoding="utf-8", newline="")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def export_lines(f):
+    """Each line of an open export, as section 4 has them: ended by \\n, with no \\r, never blank."""
+    n = 0
+    while raw := f.readline(MAX_LINE + 1):
+        n += 1
+        if len(raw) > MAX_LINE:
+            raise ValueError(f"line {n}: longer than {MAX_LINE} characters")
+        if "\r" in raw:
+            raise ValueError(f"line {n}: holds \\r; lines end with \\n alone")
+        if not raw.endswith("\n"):
+            raise ValueError(f"line {n}: not ended by \\n")
+        if not raw.strip():
+            raise ValueError(f"line {n}: blank")
+        yield raw
 
 
 def check_row(row: dict, where: str) -> None:
@@ -262,8 +304,6 @@ def verify(
     trailer = None
     pending = dict(receipts)
     for raw in lines:
-        if not raw.strip():
-            continue
         if trailer is not None:
             raise ValueError("lines after the trailer")
         row = parse(raw)
@@ -385,10 +425,13 @@ def check_trailer(
     if stated is not None:
         if anchor is None:
             raise ValueError("trailer states an anchor: pass --anchor")
-        if not isinstance(stated, dict) or (
-            stated.get("sequence_num"),
-            stated.get("event_hash"),
-        ) != anchor:
+        if (
+            not isinstance(stated, dict)
+            or set(stated) != ANCHOR
+            or type(stated["sequence_num"]) is not int
+            or type(stated["event_hash"]) is not str
+            or (stated["sequence_num"], stated["event_hash"]) != anchor
+        ):
             raise ValueError(f"trailer anchor {stated} is not the anchor given")
 
 
@@ -836,8 +879,8 @@ def checkpoint_main(args) -> int:
         return report(chain, [], args.json)
     try:
         receipts = receipts_from(args.receipt)
-        with open(args.export, encoding="utf-8") as f:
-            tenant, count, head, span = verify(f, args.tenant, args.head, receipts, found, marks,
+        with open_export(args.export) as f:
+            tenant, count, head, span = verify(export_lines(f), args.tenant, args.head, receipts, found, marks,
                                               anchor=anchor, full=args.full)
         chain.update(status="ok", tenant_id=tenant, count=count, head=head.hex(), redacted=span["redacted"],
                      line=f"OK: {count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}")
@@ -904,10 +947,10 @@ def add_checkpoint_args(parser: argparse.ArgumentParser) -> None:
 
 def has_checkpoints(path: str) -> bool:
     try:
-        with open(path, encoding="utf-8") as f:
-            first = f.readline()
-        return first.startswith('{"checkpoint":')
-    except OSError:
+        with open_export(path) as f:
+            first = f.readline(len('{"checkpoint":'))
+        return first == '{"checkpoint":'
+    except (OSError, ValueError):
         return False
 
 
@@ -958,9 +1001,9 @@ def main() -> int:
     try:
         receipts = receipts_from(args.receipt)
         anchor = anchor_from(args.anchor)
-        with open(args.export, encoding="utf-8") as f:
+        with open_export(args.export) as f:
             tenant, count, head, span = verify(
-                f, args.tenant, args.head, receipts, anchor=anchor, full=args.full
+                export_lines(f), args.tenant, args.head, receipts, anchor=anchor, full=args.full
             )
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
         print(shown(f"FAIL: {err}"))

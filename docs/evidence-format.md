@@ -73,7 +73,12 @@ cut from the end. Section 5 and 6 do.
 
 ## 4. Export format
 
-An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each).
+An export is JSON lines: UTF-8, one JSON object per line, and `\n` ends
+every line, the last one too. No line holds `\r`, so a line ended by
+`\r\n` or by `\r` alone is refused, and no line is empty or whitespace
+only. A number too large for an IEEE 754 double, such as `1e400`, is
+refused as `Infinity` is.
+
 vitnum writes two kinds: a *file export*, written on the vitnum host by its
 operator, always of the whole chain, and an *HTTP export*
 (`GET /v1/export`), of the whole chain or a range of it, for a read key.
@@ -182,8 +187,10 @@ before.
 
 A verifier must refuse: a key missing or extra in an event line or a
 redacted line, a duplicate key in any object, a value of the wrong JSON
-type, `NaN` or `Infinity`, a line after the trailer, a checkpoint line
-after an event line, an error line, no trailer, and a trailer:
+type, `NaN` or `Infinity` or a number too large for a double, a line not
+ended by `\n` or holding `\r`, an empty or whitespace-only line, a line
+after the trailer, a checkpoint line after an event line, an error line,
+no trailer, and a trailer:
 
 0. that does not hold exactly the keys of a file export's or an HTTP
    export's trailer (section 4.3), or that follows a line its shape does
@@ -203,7 +210,9 @@ after an event line, an error line, no trailer, and a trailer:
 5. of an HTTP export, whose `redacted` is not the number of redacted
    lines;
 6. whose `anchor` is not `null` and is not the anchor the verifier was
-   given, or that states one when none was given;
+   given, or that states one when none was given: a stated anchor holds
+   exactly `sequence_num`, a JSON integer (`3.0` is the wrong type), and
+   `event_hash`, a string;
 7. whose tenant is not the events' tenant.
 
 These rules catch an export cut short or garbled by accident. They do not
@@ -401,9 +410,12 @@ signature.
 | `SHA256SUMS` | the same hashes, plus the manifest's, for `sha256sum -c` |
 
 `evidence_pack.py check DIR --pubkey KEYS --tsa-ca PEM`
-recomputes the hashes and reruns the verifier on the packed export and
-checkpoints, against the recipient's own public keys and TSA CA, which it
-requires. It never uses the keys, certificates or arguments in the pack:
+recomputes the hashes, reading no file past the size the manifest gives
+it, and fails a pack with any entry that is not a regular file or a
+directory (a symlink, a FIFO, a device), or any file missing, unlisted or
+not matching the manifest. Only then does it rerun the verifier on the
+packed export and checkpoints, against the recipient's own public keys and
+TSA CA, which it requires. It never uses the keys, certificates or arguments in the pack:
 whoever builds a pack chooses those, and could pack a forged export with
 a key of their own. It prints the key ids and CA fingerprints it used and
 warns when the pack's copies differ. It runs the verifier from a new empty

@@ -97,7 +97,9 @@ and TSA CA (`check` requires both and never uses the copies in the pack):
 
 For a pack of a range, pass `--anchor` (and `--full` or `--allow-redacted`)
 to both `build` and `check`. `check` runs the verifier from an empty
-directory, so nothing in the pack is run.
+directory, so nothing in the pack is run, and only once every file in the
+pack is a regular file matching the manifest: a symlink, FIFO or device
+in the pack fails it.
 
 ## Exit codes
 
@@ -175,10 +177,12 @@ Find the event with that `event_id` in a verified export and compare its
 `payload_hash`. A span vitnum would reject prints `rejected <reason>`
 with vitnum's reason, such as `missing_ai_system` or `invalid_span_id`. A
 request vitnum would refuse whole (HTTP 400) prints the reason on stderr
-and exits 1; one nested too deeply for Python exits 2. What only the
-server knows is not checked: whether the key may write for the AI system,
-its content mode, event ids already stored, and the configured size
-limits.
+and exits 1, as does one larger than `--max-body BYTES` (default 1 MiB,
+vitnum's default `max_body`; pass the server's own if it is set higher);
+one nested too deeply for Python exits 2. What only the server knows is
+not checked: whether the key may write for the AI system, its content
+mode, event ids already stored, and the configured limits on spans per
+request and payload size.
 
 ### Only metadata is kept by default
 

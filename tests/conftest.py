@@ -12,6 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 VERIFIER = os.path.join(ROOT, "verify_chain.py")
 PACK = os.path.join(ROOT, "evidence_pack.py")
+OTLP = os.path.join(ROOT, "otlp_commitment.py")
 
 
 def fixture(name: str) -> str:

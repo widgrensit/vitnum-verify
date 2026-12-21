@@ -8,9 +8,11 @@ Usage: verify_chain.py EXPORT.jsonl [--tenant UUID] [--receipt SEQ:HASH ...] [--
 
 Recomputes every payload hash from the exported bytes and every event hash
 from its envelope, and checks each event links to the one before. The export
-ends with a trailer line giving the tenant and the event count; a file
-without it, or with a different count, fails, so a truncated export cannot
-pass. Events removed from the end before the export show only against a
+ends with a trailer line giving the tenant, the event count and the
+number of checkpoint lines (absent counts as 0); a file without it, or
+with a different count, fails, so a truncated export, or one with its
+checkpoint lines removed, cannot pass. An export that ended with an
+{"error": ...} line in place of a trailer fails. Events removed from the end before the export show only against a
 receipt you kept: pass it with --receipt.
 
 An export of a range that starts after sequence 1 needs --anchor SEQ:HASH,
@@ -43,9 +45,11 @@ before signed_at and no more than --max-stamp-delay after it, so a head
 signed with a backdated signed_at fails. With --tsa-ca, a checkpoint
 without a time stamp fails.
 Each check prints a verdict, then the whole; --json prints the same as
-JSON. docs/evidence-format.md describes every format checked here.
+JSON. docs/evidence-format.md in the vitnum-verify repository describes
+every format checked here.
 
-Take this script from the vitnum-verify repository; never run a copy that came
+Take this script from the vitnum-verify repository,
+https://github.com/widgrensit/vitnum-verify; never run a copy that came
 with the export it is meant to check.
 
 Exit 0 when the chain holds and every check passed (VERDICT: OK); 1 when
@@ -295,9 +299,10 @@ def verify(
     if trailer is None:
         raise ValueError("no trailer line: the export is incomplete")
     check_trailer(trailer, count, first, seq, redacted, anchor)
+    read = 0 if checkpoints is None else len(checkpoints)
     told = trailer.get("checkpoints", 0)
-    if checkpoints is not None and (type(told) is not int or told != len(checkpoints)):
-        raise ValueError(f"trailer does not match the {len(checkpoints)} checkpoints read")
+    if type(told) is not int or told != read:
+        raise ValueError(f"trailer does not match the {read} checkpoints read")
     if seen_tenant is None:
         seen_tenant = trailer.get("tenant_id")
     if type(seen_tenant) is not str or trailer.get("tenant_id") != seen_tenant:

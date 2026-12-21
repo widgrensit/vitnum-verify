@@ -217,3 +217,20 @@ def test_bad_invocation_exits_1():
     result = verify()
     assert result.returncode == 1
     assert "usage:" in result.stderr
+
+
+def test_stripped_checkpoint_lines_fail_without_checkpoint_options(tmp_path):
+    rows = [r for r in read_lines("chain.jsonl") if "checkpoint" not in r]
+    assert trailer(rows)["checkpoints"] == 2
+    result = verify(write_lines(tmp_path / "stripped.jsonl", rows))
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: trailer does not match the 0 checkpoints read\n"
+
+
+def test_stripped_checkpoint_lines_with_count_zero_ok(tmp_path):
+    rows = [r for r in read_lines("chain.jsonl") if "checkpoint" not in r]
+    trailer(rows)["checkpoints"] = 0
+    result = verify(write_lines(tmp_path / "stripped.jsonl", rows))
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.startswith("OK: 8 events")
+

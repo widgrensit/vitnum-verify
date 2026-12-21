@@ -103,7 +103,9 @@ INCOMPLETE is not a pass.
 - A checkpoint signed by a key you pinned, and matching the chain, finds
   both: a rewritten chain no longer has the signed hash, and a cut one no
   longer reaches the signed sequence number. When the export lists its
-  checkpoints, one you kept that it no longer lists was deleted.
+  checkpoints, one you kept that it no longer lists was deleted. The
+  trailer counts the checkpoint lines, so an export stripped of them
+  fails even when checked without keys.
 - A valid RFC 3161 time stamp proves the checkpoint existed at its
   `genTime`, a time the operator cannot set. The signature alone does not
   date it: whoever holds the signing key chooses `signed_at`.

@@ -1,7 +1,8 @@
 # vitnum evidence format
 
 Version 1. This is everything an auditor needs to check vitnum evidence
-with a verifier of their own. `verify_chain.py` in this repository is one such
+with a verifier of their own. `verify_chain.py` in the vitnum-verify
+repository (https://github.com/widgrensit/vitnum-verify) is one such
 verifier; where it and this document disagree, this document is meant and
 the script has a bug.
 
@@ -72,14 +73,19 @@ cut from the end. Section 5 and 6 do.
 
 ## 4. Export format
 
-An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each),
-in this order:
+An export is JSON lines (UTF-8, one JSON object per line, `\n` ends each).
+vitnum writes two kinds: a *file export* (`vitnum_chain:export/2`), always
+of the whole chain, and an *HTTP export* (`GET /v1/export`), of the whole
+chain or a range of it, for a read key. Their lines come in this order:
 
 1. zero or more checkpoint lines, `{"checkpoint": C}`, oldest first, where
-   `C` is a checkpoint object (section 5);
-2. one line per event, in sequence order;
-3. one trailer line, `{"trailer": {"tenant_id": T, "count": N,
-   "checkpoints": K}}`.
+   `C` is a checkpoint object (section 5); only a file export has them;
+2. one line per event, in sequence order: an event line, or in an HTTP
+   export a redacted line (section 4.2);
+3. one trailer line (section 4.3), or, when an HTTP export failed after it
+   started, one error line in its place (section 4.4).
+
+### 4.1 Event lines
 
 An event line holds exactly these keys: `hash_version`, `tenant_id`,
 `stream`, `sequence_num`, `event_id`, `ai_system_id`, `occurred_at`,
@@ -89,17 +95,103 @@ An event line holds exactly these keys: `hash_version`, `tenant_id`,
 `sequence_num` and `hash_version` are JSON integers; `trace_id`,
 `parent_event_id` and `commitment_scheme` are strings or null.
 
-A verifier must refuse: a key missing or extra, a duplicate key in any
-object, a value of the wrong JSON type, `NaN` or `Infinity`, a line after
-the trailer, a checkpoint line after an event line, no trailer, a trailer
-whose `count` is not the number of event lines or whose `checkpoints` is
-not the number of checkpoint lines (an absent `checkpoints` counts as 0,
-so an export with checkpoint lines must state it), and a trailer tenant
-that is not the events' tenant. `count`, `checkpoints` and a checkpoint's
-`version` are JSON integers: `true` or `1.0` is the wrong type. Checkpoints are read before the events when the
-export is made, so every checkpoint in an export names an event in it.
+### 4.2 Redacted lines
 
-The export is written unchecked: its verdict is the verifier's alone.
+A read key scoped to some AI systems gets every event of the other AI
+systems as a redacted line, so the chain still links. It holds exactly:
+
+```json
+{"sequence_num": 7, "prev_hash": "<hex>", "event_hash": "<hex>", "redacted": true}
+```
+
+`sequence_num` is a JSON integer, `prev_hash` and `event_hash` 64
+lowercase hex digits, and `redacted` the JSON `true`. A line holding the
+key `redacted` is a redacted line, and any other key or value fails it.
+Its `event_hash` cannot be recomputed, so the verifier checks only rules 1
+and 2 of section 3 for it: its `sequence_num` follows the one before and
+its `prev_hash` is the `event_hash` before it. The next event must then
+link to its `event_hash`, which is taken as stated, also for receipts and
+checkpoints at its sequence number. Nothing about what it stands for is
+checked: not its content, not its tenant, not which AI system it came
+from. So a server could show an event of the key's own AI systems as
+redacted, with its true hashes, and the export would still pass. A
+verifier must report how many redacted lines it accepted, and must offer
+to refuse them all (`verify_chain.py --full`) for a key that covers every
+AI system.
+
+### 4.3 Trailer
+
+A file export ends with:
+
+```json
+{"trailer": {"tenant_id": T, "count": N, "checkpoints": K}}
+```
+
+An HTTP export ends with:
+
+```json
+{"trailer": {"tenant_id": T, "count": N, "from_seq": F, "to_seq": L,
+             "anchor": A, "redacted": R}}
+```
+
+| Key | Value |
+|---|---|
+| `tenant_id` | the tenant's UUID |
+| `count` | the number of event lines, redacted ones included |
+| `checkpoints` | the number of checkpoint lines; absent counts as 0 |
+| `from_seq`, `to_seq` | the first and last sequence numbers of the range, bounded by the head when the export started; an empty chain gives 1 and 0 |
+| `anchor` | `null` when the range starts at 1, otherwise `{"sequence_num": S - 1, "event_hash": "<hex>"}`, where `S` is the first exported event's `sequence_num` and the hash its stored `prev_hash` |
+| `redacted` | the number of redacted lines |
+
+`count`, `checkpoints`, `from_seq`, `to_seq` and `redacted` are JSON
+integers: `true` or `1.0` is the wrong type. A verifier may ignore other
+trailer keys; version 1 defines none.
+
+The trailer is not signed, and the `anchor` in it is the server's word:
+a range that starts after 1 is checked from an anchor the verifier is
+given by someone who holds it (a checkpoint or receipt, section 5.3), and
+the trailer's `anchor` must be that one.
+
+### 4.4 Error line
+
+An HTTP export streams its lines as it reads them, so once the status is
+sent a failure can only be told in the body. It then ends with
+`{"error": CODE}` in place of the trailer, after the lines already sent:
+
+| `CODE` | Cause |
+|---|---|
+| `export_interrupted` | the database failed, or the export crashed |
+| `key_revoked` | the read key was revoked during the export (it is checked again every `export_key_check_ms`) |
+| `export_timeout` | the export ran longer than `export_max_ms` |
+
+Such an export is incomplete: a verifier must fail it, whatever came
+before.
+
+### 4.5 What a verifier refuses
+
+A verifier must refuse: a key missing or extra in an event line or a
+redacted line, a duplicate key in any object, a value of the wrong JSON
+type, `NaN` or `Infinity`, a line after the trailer, a checkpoint line
+after an event line, an error line, no trailer, and a trailer:
+
+1. whose `count` is not the number of event lines;
+2. whose `checkpoints` is not the number of checkpoint lines, whether or
+   not the verifier was asked to check checkpoints (an absent
+   `checkpoints` counts as 0, so an export with checkpoint lines must
+   state it, and one stripped of them fails);
+3. whose `from_seq` is not the first event's `sequence_num`, or `to_seq`
+   not the last one's, when it has events;
+4. whose `redacted` (absent counts as 0) is not the number of redacted
+   lines;
+5. whose `anchor` is not `null` and is not the anchor the verifier was
+   given, or that states one when none was given;
+6. whose tenant is not the events' tenant.
+
+A checkpoint's `version` is a JSON integer too. Checkpoints are read
+before the events when a file export is made, so every checkpoint in it
+names an event in it.
+
+An export is written unchecked: its verdict is the verifier's alone.
 
 ## 5. Checkpoints
 

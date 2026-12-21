@@ -28,7 +28,8 @@ the pack is whole and its verdict is OK; 2 when it is whole and the
 verdict is INCOMPLETE (a check was skipped); 1 otherwise. build exits the
 same way on its verdict.
 
-Take both scripts from the vitnum-verify repository, not from the pack.
+Take both scripts from the vitnum-verify repository,
+https://github.com/widgrensit/vitnum-verify, not from the pack.
 """
 
 from __future__ import annotations

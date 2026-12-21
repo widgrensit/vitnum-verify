@@ -106,6 +106,8 @@ INCOMPLETE is not a pass.
   checkpoints, one you kept that it no longer lists was deleted. The
   trailer counts the checkpoint lines, so an export stripped of them
   fails even when checked without keys.
+- An export of `GET /v1/export` that failed while it streamed ends with
+  an `{"error": ...}` line in place of the trailer, and fails.
 - A valid RFC 3161 time stamp proves the checkpoint existed at its
   `genTime`, a time the operator cannot set. The signature alone does not
   date it: whoever holds the signing key chooses `signed_at`.

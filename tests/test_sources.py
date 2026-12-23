@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import time
 
 import pytest
 from conftest import read_lines, verify, verify_json, write_lines
@@ -101,7 +102,8 @@ def test_numbered_in_any_order_is_ok(tmp_path, vc):
     [summary] = found["sources"]
     rows = base()
     assert summary == {"source": SOURCE, "ai_system_id": rows[0]["ai_system_id"], "from": 1, "highest": 8,
-                       "last_at": rows[6]["occurred_at"], "closed": False, "missing": 0, "gaps": []}
+                       "last_at": rows[6]["occurred_at"], "closed": False, "missing": 0, "gap_count": 0,
+                       "gaps": []}
 
 
 def test_events_without_a_source_are_not_counted(tmp_path, vc):
@@ -179,6 +181,12 @@ def test_a_number_used_twice_fails(tmp_path, vc):
     result = verify(export(tmp_path, vc, numbered([1, 2, 3, 2])))
     assert result.returncode == 1
     assert result.stdout == "FAIL: sequence 4: source_seq 2 appears twice in its source\n"
+
+
+def test_a_late_number_used_twice_names_the_second(tmp_path, vc):
+    result = verify(export(tmp_path, vc, numbered([5, 1, 3, 1, 2, 4])))
+    assert result.returncode == 1
+    assert result.stdout == "FAIL: sequence 4: source_seq 1 appears twice in its source\n"
 
 
 def test_a_source_of_two_ai_systems_fails(tmp_path, vc):
@@ -264,3 +272,23 @@ def test_runs_match_a_set(vc):
         assert [n for a, b in summary["gaps"] for n in range(a, b + 1)] == missing
         assert summary["missing"] == len(missing)
         assert summary["highest"] == kept[-1]
+
+
+def test_late_numbers_cost_one_sort(vc):
+    """Numbers sent highest first must not make each one an insert into the middle of a list."""
+    src = vc.Source(SYSTEM)
+    top = 400_000
+    for n in range(top, 0, -2):
+        src.add(n, f"sequence {n}")
+    started = time.perf_counter()
+    summary = src.summary(SOURCE, ranged=False)
+    assert time.perf_counter() - started < 5
+    assert (summary["highest"], summary["missing"], summary["gap_count"]) == (top, top // 2, top // 2)
+    assert len(summary["gaps"]) == vc.LISTED_GAPS
+    assert summary["gaps"][:2] == [[1, 1], [3, 3]]
+    src = vc.Source(SYSTEM)
+    for n in range(top, 0, -1):
+        src.add(n, "first")
+    src.add(7, "again")
+    with pytest.raises(ValueError, match="^again: source_seq 7 appears twice"):
+        src.summary(SOURCE, ranged=False)

@@ -533,7 +533,7 @@ th{background:#eee}.hash,.id{font-family:ui-monospace,monospace;font-size:.85em;
 .verdict{font-size:1.3em;font-weight:bold;padding:.4em .6em;border:2px solid}
 .verdict.ok{border-color:#1a7f37;color:#1a7f37}.verdict.fail{border-color:#b00020;color:#b00020}
 .verdict.incomplete{border-color:#9a6700;color:#9a6700}
-tr.fail td{background:#fde8ea}tr.skip td{background:#fff6d6}
+tr.fail td{background:#fde8ea}tr.skip td,tr.incomplete td{background:#fff6d6}
 ul{margin:.2em 0;padding-left:1.4em}.trace{break-inside:avoid}
 @media print{body{margin:0;max-width:none}h2{break-after:avoid}tr{break-inside:avoid}}
 </style></head><body>

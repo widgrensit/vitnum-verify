@@ -1,6 +1,7 @@
 # vitnum evidence format
 
-Version 1. This is everything an auditor needs to check vitnum evidence
+Version 2 of this document; it adds envelope version 2 (section 2.2) and
+sources (section 3.1). This is everything an auditor needs to check vitnum evidence
 with a verifier of their own. `verify_chain.py` in the vitnum-verify
 repository (https://github.com/widgrensit/vitnum-verify) is one such
 verifier; where it and this document disagree, this document is meant and
@@ -23,7 +24,9 @@ absent        = 0x00
 So an absent value and an empty one differ, and no value can run into the
 next. Strings are their UTF-8 bytes.
 
-## 2. Event hash, envelope version 1
+## 2. Event hash
+
+### 2.1 Envelope version 1
 
 ```
 event_hash = SHA-256(
@@ -54,6 +57,32 @@ is 32 zero bytes.
 For `full`, recompute `payload_hash` from the decoded bytes; the base64
 must be canonical (re-encoding the bytes gives the same text).
 
+`stream` names the chain within the tenant: `main` today, and an AI
+system's own chain once a tenant has one per AI system.
+
+### 2.2 Envelope version 2
+
+Version 2 also hashes the event's source and its number within that source
+(section 3.1), before `prev_hash`:
+
+```
+event_hash = SHA-256(
+    field("vitnum-event") || 0x02 ||
+    field(tenant_id) || field(stream) || field(decimal(sequence_num)) ||
+    field(event_id) || field(ai_system_id) || field(kind) ||
+    field(occurred_at) || field(received_at) ||
+    opt(trace_id) || opt(parent_event_id) ||
+    field(content_mode) || opt(payload_hash) || opt(commitment_scheme) ||
+    opt(source) || opt(decimal(source_seq)) ||
+    field(prev_hash)
+)
+```
+
+`source` is 26 characters of lowercase base32 (`a` to `z`, `2` to `7`),
+chosen at random when the source starts, and nothing else: no host name
+or anything that could be personal data. `source_seq` is an integer from
+1. An event has both or neither; with neither, both are `absent`.
+
 ## 3. Chain rules
 
 A tenant has one chain. For the events sorted by `sequence_num`:
@@ -62,14 +91,48 @@ A tenant has one chain. For the events sorted by `sequence_num`:
 2. every event's `prev_hash` is the `event_hash` of the one before, or 32
    zero bytes for the first;
 3. every event's `event_hash` is the hash of section 2 over its own fields;
-4. `hash_version` is 1 for every event (no other version exists), and
-   never goes down along the chain;
+4. `hash_version` is 1 or 2 for every event (no other version exists),
+   and never goes down along the chain;
 5. every event has the tenant id of the chain.
 
 Rules 1 to 3 catch an edit, insertion, deletion or reordering of any event
 before the last one, by anyone who does not recompute every hash after it.
 They do not catch a chain recomputed from an edited event on, nor events
 cut from the end. Section 5 and 6 do.
+
+### 3.1 Sources
+
+Rules 1 to 3 prove nothing about events that never arrived. A *source*, one
+sending process such as an SDK instance from start to stop, numbers the
+events it sends 1, 2, 3 and so on, with no gaps, and an event keeps its
+number through every retry. For the events of each source in an export:
+
+6. they all have the same `ai_system_id`;
+7. no two have the same `source_seq`;
+8. their `source_seq` values are every number from 1 to the highest one.
+
+Events of one source may sit in any order in the chain, since concurrent
+sends arrive in any order. Rules 6 and 7 fail the export. A number missing
+under rule 8 is a *gap*: an event the source sent that the chain does not
+hold. A gap proves no change to the chain, only that something sent never
+arrived, so it does not fail the export; it makes the verdict no better
+than INCOMPLETE, and a verifier reports each source with a gap and its
+missing numbers.
+
+A range export (an `anchor` other than `null`, section 4.3) may start after
+a source's first events, so there rule 8 runs from the lowest number the
+export holds for that source. A read key covers whole AI systems, so by
+rule 6 a source's events are all redacted lines or none; an event of the
+key's own AI systems that the server shows as redacted (section 4.2) then
+shows as a gap.
+
+Numbering shows no loss after a source's highest number. For that a
+source sends `vitnum.heartbeat` events (content mode `none`) at an interval
+its AI system declares, and `vitnum.source_closed` last when it stops
+cleanly. They are events like any other: a verifier reports, for each
+source, its AI system, highest number, the `occurred_at` of its event with
+that number, and whether it holds a `vitnum.source_closed` event. Whether
+that is recent enough is for the reader to judge against the interval.
 
 ## 4. Export format
 
@@ -93,13 +156,15 @@ Their lines come in this order:
 
 ### 4.1 Event lines
 
-An event line holds exactly these keys: `hash_version`, `tenant_id`,
-`stream`, `sequence_num`, `event_id`, `ai_system_id`, `occurred_at`,
-`received_at`, `trace_id`, `parent_event_id`, `kind`, `content_mode`,
-`payload` (base64 or null), `payload_hash` (hex or null),
+An event line of version 1 holds exactly these keys: `hash_version`,
+`tenant_id`, `stream`, `sequence_num`, `event_id`, `ai_system_id`,
+`occurred_at`, `received_at`, `trace_id`, `parent_event_id`, `kind`,
+`content_mode`, `payload` (base64 or null), `payload_hash` (hex or null),
 `commitment_scheme`, `prev_hash` (hex), `event_hash` (hex).
 `sequence_num` and `hash_version` are JSON integers; `trace_id`,
-`parent_event_id` and `commitment_scheme` are strings or null.
+`parent_event_id` and `commitment_scheme` are strings or null. An event
+line of version 2 holds exactly those keys and `source` and `source_seq`:
+both null, or a string as section 2.2 says and a JSON integer from 1.
 
 ### 4.2 Redacted lines
 
@@ -362,7 +427,7 @@ Given an export, your pinned public keys, the checkpoints you kept, and
 your TSA CA certificates:
 
 1. Read the export as section 4, collecting checkpoint lines.
-2. Walk the events applying section 3, remembering the event hash at
+2. Walk the events applying section 3, sources included, remembering the event hash at
    every sequence number a checkpoint (from the export or kept) names.
 3. Check the trailer.
 4. Check every checkpoint, exported and kept, as section 5.3.
@@ -375,8 +440,9 @@ your TSA CA certificates:
    no signature covers them, only receipts you hold.
 7. The verdict is OK only when every check ran and passed, FAIL when any
    check failed, and INCOMPLETE when none failed but some could not run,
-   for want of a public key, a TSA CA or a tool, or when the export holds
-   redacted lines the auditor did not accept (section 4.2). INCOMPLETE is
+   for want of a public key, a TSA CA or a tool, when the export holds
+   redacted lines the auditor did not accept (section 4.2), or when a
+   source has a gap (section 3.1). INCOMPLETE is
    not a pass: `verify_chain.py` exits 0 for OK, 1 for FAIL and 2 for
    INCOMPLETE. Report each check on its own: a chain that fails at event
    57 with a matching checkpoint at 50 shows the change came after 50.

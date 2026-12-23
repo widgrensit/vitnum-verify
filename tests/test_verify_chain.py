@@ -25,6 +25,7 @@ def statuses(result: dict, check: str) -> list[str]:
 def test_known_vectors(vc):
     """The envelope vectors vitnum's own Erlang tests pin, so this verifier hashes as the server does."""
     row = {
+        "hash_version": 1,
         "tenant_id": "0193e5a0-0000-7000-8000-000000000001",
         "stream": "main",
         "sequence_num": 1,

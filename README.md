@@ -109,7 +109,7 @@ in the pack fails it.
 |---|---|
 | 0 | OK: every check ran and passed |
 | 1 | FAIL: a check failed, or the invocation or a pack was bad |
-| 2 | INCOMPLETE: none failed, but some were skipped for want of a key, a TSA CA or openssl, or redacted lines were not accepted |
+| 2 | INCOMPLETE: none failed, but some were skipped for want of a key, a TSA CA or openssl, redacted lines were not accepted, or a source has a gap |
 
 INCOMPLETE is not a pass.
 
@@ -145,6 +145,15 @@ INCOMPLETE is not a pass.
   belongs to. An export that holds any is at best INCOMPLETE unless you
   pass `--allow-redacted N`; `--full` refuses them all. Only an HTTP
   export may hold them.
+- An event of envelope version 2 can name its source, one sending
+  process, and its number within it. A number missing below a source's
+  highest is a gap: an event the source sent that the chain does not hold.
+  A gap makes the verdict at best INCOMPLETE; a source that reuses a
+  number or sends for two AI systems fails. Events lost after a source's
+  highest number do not show as a gap: the verifier lists each source with
+  its highest number, when that event occurred and whether the source
+  closed, to judge against the AI system's heartbeat interval. Events sent
+  without a source, such as OpenTelemetry spans, are not counted.
 - Pin the public keys out of band. Whoever can change the deployment can
   change what `/.well-known/vitnum-checkpoint-keys` says.
 - An evidence pack proves nothing by itself; anyone can rebuild one. Its

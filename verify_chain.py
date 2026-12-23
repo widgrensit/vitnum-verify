@@ -1011,6 +1011,8 @@ def checkpoint_main(args) -> int:
                      line=f"OK: {count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}")
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
         chain.update(status="fail", detail=str(err), line=f"FAIL: {err}")
+        # The trailer that tells the shape was never reached: only checkpoint lines show a file export.
+        span["lists_checkpoints"] = bool(found)
     exported = None
     if span["lists_checkpoints"]:
         exported = {(cp.get("sequence_num"), cp.get("signature")) for cp in found if isinstance(cp, dict)}

@@ -113,6 +113,31 @@ def test_kept_checkpoint_missing_from_export_fails(tmp_path):
     assert [(c["sequence_num"], c["status"]) for c in kept] == [(6, "fail")]
 
 
+def test_broken_http_export_does_not_report_kept_checkpoints_missing(tmp_path):
+    """An HTTP export never lists checkpoints, also when its chain breaks before the trailer."""
+    rows = read_lines("export.jsonl")
+    rows[3]["kind"] = "tool.call.edited"
+    code, result = verify_json(write_lines(tmp_path / "export.jsonl", rows),
+                               "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 1
+    assert result["chain"]["status"] == "fail"
+    assert "sequence 4" in result["chain"]["detail"]
+    assert statuses(result, "kept") == []
+    assert "fail" in statuses(result, "chain_match")
+
+
+def test_broken_file_export_still_reports_kept_checkpoints_missing(tmp_path):
+    rows = read_lines("chain.jsonl")
+    del rows[1]
+    rows[4]["kind"] = "tool.call.edited"
+    code, result = verify_json(write_lines(tmp_path / "chain.jsonl", rows),
+                               "--checkpoints", fixture("checkpoints.json"), *TRUST)
+    assert code == 1
+    assert result["chain"]["status"] == "fail"
+    kept = [c for c in result["checks"] if c["check"] == "kept"]
+    assert [(c["sequence_num"], c["status"]) for c in kept] == [(6, "fail")]
+
+
 def test_checkpoints_signatures_and_stamps_ok():
     code, result = verify_json(fixture("chain.jsonl"), "--checkpoints", fixture("checkpoints.json"), *TRUST)
     assert code == 0

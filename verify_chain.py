@@ -41,6 +41,17 @@ best INCOMPLETE, unless you accept them with --allow-redacted N, N at
 least their count. With a read key that covers every AI system pass
 --full, which refuses any redacted line.
 
+An event of envelope version 2 may name its source, one sending process,
+and its number within it, source_seq. Each source must send for one AI
+system and use each number once, or the export fails. A number missing
+between 1 (in a range, the source's lowest number in it) and the source's
+highest is a gap: an event the source sent that the chain does not hold.
+It makes the verdict at best INCOMPLETE, and is reported with the source
+and the numbers missing. Every source is listed with its highest number,
+when that event occurred and whether the source closed, so a loss after
+the highest number can be judged against the AI system's heartbeat
+interval.
+
 Signed checkpoints, in the export or kept by you from GET /v1/checkpoints
 (--checkpoints), are checked against the Ed25519 public keys you pinned
 (--pubkey: PEM, or the JSON of /.well-known/vitnum-checkpoint-keys), and
@@ -73,15 +84,17 @@ with the export it is meant to check.
 
 Exit 0 when the chain holds and every check passed (VERDICT: OK); 1 when
 any check failed (VERDICT: FAIL); 2 when none failed but some were skipped
-for want of a key, a CA or openssl, or redacted lines were not accepted
-(VERDICT: INCOMPLETE), which is not a pass. Checkpoint checks run whenever the export starts with a checkpoint
-or a checkpoint option is given.
+for want of a key, a CA or openssl, redacted lines were not accepted, or a
+source has a gap (VERDICT: INCOMPLETE), which is not a pass. Checkpoint
+checks run whenever the export starts with a checkpoint or a checkpoint
+option is given.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import datetime
 import hashlib
 import json
@@ -95,7 +108,7 @@ import tempfile
 
 GENESIS = bytes(32)
 TAG = b"vitnum-event"
-LATEST = 1
+LATEST = 2
 FIELDS = {
     "hash_version",
     "tenant_id",
@@ -125,6 +138,7 @@ STRINGS = (
     "received_at",
     "content_mode",
 )
+FIELDS_V2 = FIELDS | {"source", "source_seq"}
 OPTIONAL = ("trace_id", "parent_event_id", "payload", "payload_hash", "commitment_scheme")
 HEX = ("prev_hash", "event_hash")
 MODES = ("full", "hashed", "none")
@@ -134,6 +148,9 @@ HTTP_TRAILER = {"tenant_id", "count", "from_seq", "to_seq", "anchor", "redacted"
 ANCHOR = {"sequence_num", "event_hash"}
 MAX_LINE = 64 << 20
 HEX64 = re.compile(r"[0-9a-f]{64}")
+SOURCE = re.compile(r"[a-z2-7]{26}")
+CLOSED = "vitnum.source_closed"
+SHOWN_GAPS = 20
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 
 
@@ -151,9 +168,10 @@ def optional(value: str | None) -> bytes:
 
 
 def event_hash(row: dict, payload_hash: bytes | None, prev_hash: bytes) -> bytes:
+    version = row["hash_version"]
     parts = [
         field(TAG),
-        bytes([1]),
+        bytes([version]),
         field(row["tenant_id"].encode()),
         field(row["stream"].encode()),
         field(str(row["sequence_num"]).encode()),
@@ -167,8 +185,11 @@ def event_hash(row: dict, payload_hash: bytes | None, prev_hash: bytes) -> bytes
         field(row["content_mode"].encode()),
         b"\x00" if payload_hash is None else field(payload_hash),
         optional(row["commitment_scheme"]),
-        field(prev_hash),
     ]
+    if version >= 2:
+        seq = row["source_seq"]
+        parts += [optional(row["source"]), optional(None if seq is None else str(seq))]
+    parts.append(field(prev_hash))
     return hashlib.sha256(b"".join(parts)).digest()
 
 
@@ -230,10 +251,13 @@ def export_lines(f):
 
 
 def check_row(row: dict, where: str) -> None:
-    if set(row) != FIELDS:
-        raise ValueError(f"{where}: unexpected fields {sorted(set(row) ^ FIELDS)}")
+    fields = FIELDS_V2 if type(row.get("hash_version")) is int and row["hash_version"] >= 2 else FIELDS
+    if set(row) != fields:
+        raise ValueError(f"{where}: unexpected fields {sorted(set(row) ^ fields)}")
     if type(row["sequence_num"]) is not int or type(row["hash_version"]) is not int:
         raise ValueError(f"{where}: sequence_num and hash_version must be integers")
+    if fields is FIELDS_V2:
+        check_source(row, where)
     for name in STRINGS + HEX:
         if type(row[name]) is not str:
             raise ValueError(f"{where}: {name} must be a string")
@@ -247,6 +271,82 @@ def check_row(row: dict, where: str) -> None:
     for name in ("occurred_at", "received_at"):
         if not TIMESTAMP.fullmatch(row[name]):
             raise ValueError(f"{where}: {name} is not RFC 3339 UTC with six fraction digits")
+
+
+def check_source(row: dict, where: str) -> None:
+    source, seq = row["source"], row["source_seq"]
+    if source is None and seq is None:
+        return
+    if type(source) is not str or not SOURCE.fullmatch(source):
+        raise ValueError(f"{where}: source must be 26 characters of lowercase base32, or null with source_seq")
+    if type(seq) is not int or seq < 1:
+        raise ValueError(f"{where}: source_seq must be an integer from 1, or null with source")
+
+
+class Source:
+    """The numbers one source's events hold, kept as sorted runs: few, since a source mostly arrives in order."""
+
+    def __init__(self, ai_system: str):
+        self.ai_system = ai_system
+        self.starts: list[int] = []
+        self.ends: list[int] = []
+        self.last_at = ""
+        self.closed = False
+
+    def add(self, n: int, where: str) -> None:
+        i = bisect.bisect_right(self.starts, n) - 1
+        if i >= 0 and self.ends[i] >= n:
+            raise ValueError(f"{where}: source_seq {n} appears twice in its source")
+        left = i >= 0 and self.ends[i] == n - 1
+        right = i + 1 < len(self.starts) and self.starts[i + 1] == n + 1
+        if left and right:
+            self.ends[i] = self.ends.pop(i + 1)
+            del self.starts[i + 1]
+        elif left:
+            self.ends[i] = n
+        elif right:
+            self.starts[i + 1] = n
+        else:
+            self.starts.insert(i + 1, n)
+            self.ends.insert(i + 1, n)
+
+    def summary(self, name: str, ranged: bool) -> dict:
+        low = self.starts[0] if ranged else 1
+        gaps, expect = [], low
+        for a, b in zip(self.starts, self.ends, strict=True):
+            if a > expect:
+                gaps.append([expect, a - 1])
+            expect = b + 1
+        return {
+            "source": name,
+            "ai_system_id": self.ai_system,
+            "from": low,
+            "highest": self.ends[-1],
+            "last_at": self.last_at,
+            "closed": self.closed,
+            "missing": sum(b - a + 1 for a, b in gaps),
+            "gaps": gaps,
+        }
+
+
+def take_source(sources: dict[str, Source], row: dict, where: str) -> None:
+    name = row.get("source")
+    if name is None:
+        return
+    src = sources.setdefault(name, Source(row["ai_system_id"]))
+    if row["ai_system_id"] != src.ai_system:
+        raise ValueError(f"{where}: source {name} sends for AI system {src.ai_system}, not {row['ai_system_id']}")
+    src.add(row["source_seq"], where)
+    if row["source_seq"] == src.ends[-1]:
+        src.last_at = row["occurred_at"]
+    if row["kind"] == CLOSED:
+        src.closed = True
+
+
+def gap_text(s: dict) -> str:
+    shown = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in s["gaps"][:SHOWN_GAPS])
+    more = "" if len(s["gaps"]) <= SHOWN_GAPS else f" and {len(s['gaps']) - SHOWN_GAPS} more gaps"
+    return f"source {s['source']} (AI system {s['ai_system_id']}) misses {s['missing']}: {shown}{more}"
 
 
 def check_redacted(row: dict, where: str) -> None:
@@ -303,6 +403,7 @@ def verify(
     seen_tenant = tenant
     trailer = None
     pending = dict(receipts)
+    sources: dict[str, Source] = {}
     for raw in lines:
         if trailer is not None:
             raise ValueError("lines after the trailer")
@@ -349,6 +450,7 @@ def verify(
             if row["hash_version"] < floor:
                 raise ValueError(f"{where}: hash version went down to {row['hash_version']}")
             floor = row["hash_version"]
+            take_source(sources, row, where)
             payload_hash = content(row, where)
             computed = event_hash(row, payload_hash, prev)
             if computed.hex() != row["event_hash"]:
@@ -378,7 +480,9 @@ def verify(
         raise ValueError(f"receipts for missing events: {sorted(pending)}")
     if head is not None and prev.hex() != head.lower():
         raise ValueError(f"head {prev.hex()} is not the receipt head {head}")
-    span = {"first": first, "last": seq, "redacted": redacted, "lists_checkpoints": shape == "file"}
+    summaries = [src.summary(name, anchor is not None) for name, src in sorted(sources.items())]
+    span = {"first": first, "last": seq, "redacted": redacted, "lists_checkpoints": shape == "file",
+            "sources": summaries}
     return seen_tenant, count, prev, span
 
 
@@ -453,7 +557,7 @@ def digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
-WHOLE = ("redacted", "coverage")
+WHOLE = ("redacted", "sources", "coverage")
 CHECKPOINT_TAG = b"vitnum-checkpoint"
 CHECKPOINT_FIELDS = {
     "tenant_id",
@@ -801,7 +905,7 @@ def check_stamps(base: dict, cp: dict, args, exe: str | None, tmp: str) -> list[
 
 def report(chain: dict, checks: list[dict], as_json: bool) -> int:
     failed = [c for c in checks + [chain] if c["status"] == "fail"]
-    skipped = [c for c in checks if c["status"] == "skip"]
+    skipped = [c for c in checks if c["status"] in ("skip", "incomplete")]
     verdict = "fail" if failed else "incomplete" if skipped else "ok"
     status = {"ok": 0, "fail": 1, "incomplete": 2}[verdict]
     if as_json:
@@ -822,7 +926,8 @@ def report(chain: dict, checks: list[dict], as_json: bool) -> int:
     if failed:
         print(f"VERDICT: FAIL, {len(failed)} of {total} checks failed")
     elif skipped:
-        print(f"VERDICT: INCOMPLETE, {len(skipped)} of {total} checks skipped")
+        how = "incomplete or skipped" if any(c["status"] == "incomplete" for c in skipped) else "skipped"
+        print(f"VERDICT: INCOMPLETE, {len(skipped)} of {total} checks {how}")
     else:
         print(f"VERDICT: OK, {total} checks passed")
     return status
@@ -841,6 +946,8 @@ def whole_checks(args, keys: dict | None, span: dict, covered: int | None, check
             detail += f"; --allow-redacted {n} accepts them"
         out.append({"check": "redacted", "source": "export", "sequence_num": None, "redacted": n,
                     "status": "ok" if accepted else "skip", "detail": detail})
+    if span["sources"]:
+        out.append(sources_check(span["sources"]))
     if keys is None and args.tsa_ca is None:
         return out
     base = {"check": "coverage", "source": "export", "sequence_num": covered}
@@ -858,11 +965,19 @@ def whole_checks(args, keys: dict | None, span: dict, covered: int | None, check
     return out
 
 
+def sources_check(summaries: list[dict]) -> dict:
+    """Rule 8 of section 3.1: a gap is not a failure, but nothing proves the missing events were never sent."""
+    gapped = [s for s in summaries if s["missing"]]
+    detail = f"{len(summaries)} sources, " + ("; ".join(map(gap_text, gapped)) if gapped else "no gaps")
+    return {"check": "sources", "source": "export", "sequence_num": None, "sources": summaries,
+            "status": "incomplete" if gapped else "ok", "detail": detail}
+
+
 def checkpoint_main(args) -> int:
     found: list = []
     marks: dict[int, bytes | None] = {}
     chain = {"check": "chain"}
-    span = {"last": sys.maxsize, "lists_checkpoints": True, "redacted": 0}
+    span = {"last": sys.maxsize, "lists_checkpoints": True, "redacted": 0, "sources": []}
     tenant = args.tenant
     args.anchor_seq = 0
     try:
@@ -1009,8 +1124,11 @@ def main() -> int:
         print(shown(f"FAIL: {err}"))
         return 1
     line = f"{count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}"
+    lacking = [gap_text(s) for s in span["sources"] if s["missing"]]
     if span["redacted"] > args.allow_redacted:
-        print(shown(f"INCOMPLETE: {line}; --allow-redacted {span['redacted']} accepts them"))
+        lacking.insert(0, f"--allow-redacted {span['redacted']} accepts them")
+    if lacking:
+        print(shown(f"INCOMPLETE: {line}; " + "; ".join(lacking)))
         return 2
     print(shown(f"OK: {line}"))
     return 0
@@ -1022,6 +1140,8 @@ def notes(anchor: tuple[int, str] | None, count: int, span: dict) -> str:
         out.append(f"sequences {span['first']} to {span['last']} after anchor {anchor[0]}")
     if span["redacted"]:
         out.append(f"{span['redacted']} redacted: content and AI system not checked")
+    if span["sources"]:
+        out.append(f"{len(span['sources'])} sources")
     return "".join(f", {n}" for n in out)
 
 

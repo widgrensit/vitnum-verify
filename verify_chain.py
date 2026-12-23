@@ -47,7 +47,7 @@ system and use each number once, or the export fails. A number missing
 between 1 (in a range, the source's lowest number in it) and the source's
 highest is a gap: an event the source sent that the chain does not hold.
 It makes the verdict at best INCOMPLETE, and is reported with the source
-and the numbers missing. Every source is listed with its highest number,
+and the numbers missing (in --json, the first 1000 gaps and gap_count). Every source is listed with its highest number,
 when that event occurred and whether the source closed, so a loss after
 the highest number can be judged against the AI system's heartbeat
 interval.
@@ -94,7 +94,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import bisect
 import datetime
 import hashlib
 import json
@@ -151,6 +150,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 SOURCE = re.compile(r"[a-z2-7]{26}")
 CLOSED = "vitnum.source_closed"
 SHOWN_GAPS = 20
+LISTED_GAPS = 1000
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z")
 
 
@@ -284,37 +284,46 @@ def check_source(row: dict, where: str) -> None:
 
 
 class Source:
-    """The numbers one source's events hold, kept as sorted runs: few, since a source mostly arrives in order."""
+    """The numbers one source's events hold: runs of those that arrive in order, the rest sorted in once, at the end."""
 
     def __init__(self, ai_system: str):
         self.ai_system = ai_system
         self.starts: list[int] = []
         self.ends: list[int] = []
+        self.late: list[tuple[int, str]] = []
         self.last_at = ""
         self.closed = False
 
     def add(self, n: int, where: str) -> None:
-        i = bisect.bisect_right(self.starts, n) - 1
-        if i >= 0 and self.ends[i] >= n:
-            raise ValueError(f"{where}: source_seq {n} appears twice in its source")
-        left = i >= 0 and self.ends[i] == n - 1
-        right = i + 1 < len(self.starts) and self.starts[i + 1] == n + 1
-        if left and right:
-            self.ends[i] = self.ends.pop(i + 1)
-            del self.starts[i + 1]
-        elif left:
-            self.ends[i] = n
-        elif right:
-            self.starts[i + 1] = n
+        if self.ends and n <= self.ends[-1]:
+            self.late.append((n, where))
+        elif self.ends and n == self.ends[-1] + 1:
+            self.ends[-1] = n
         else:
-            self.starts.insert(i + 1, n)
-            self.ends.insert(i + 1, n)
+            self.starts.append(n)
+            self.ends.append(n)
+
+    def settle(self) -> None:
+        # A late number is always later in the file than a run holding it, and sorts after it.
+        items = sorted([*((a, -1, b, "") for a, b in zip(self.starts, self.ends, strict=True)),
+                        *((n, i, n, where) for i, (n, where) in enumerate(self.late))])
+        self.starts, self.ends, self.late = [], [], []
+        for a, _, b, where in items:
+            if self.ends and a <= self.ends[-1]:
+                raise ValueError(f"{where}: source_seq {a} appears twice in its source")
+            if self.ends and a == self.ends[-1] + 1:
+                self.ends[-1] = b
+            else:
+                self.starts.append(a)
+                self.ends.append(b)
 
     def summary(self, name: str, ranged: bool) -> dict:
+        self.settle()
         low = self.starts[0] if ranged else 1
-        gaps, expect = [], low
+        gaps, expect, missing = [], low, 0
         for a, b in zip(self.starts, self.ends, strict=True):
             if a > expect:
+                missing += a - expect
                 gaps.append([expect, a - 1])
             expect = b + 1
         return {
@@ -324,8 +333,9 @@ class Source:
             "highest": self.ends[-1],
             "last_at": self.last_at,
             "closed": self.closed,
-            "missing": sum(b - a + 1 for a, b in gaps),
-            "gaps": gaps,
+            "missing": missing,
+            "gap_count": len(gaps),
+            "gaps": gaps[:LISTED_GAPS],
         }
 
 
@@ -345,7 +355,7 @@ def take_source(sources: dict[str, Source], row: dict, where: str) -> None:
 
 def gap_text(s: dict) -> str:
     shown = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in s["gaps"][:SHOWN_GAPS])
-    more = "" if len(s["gaps"]) <= SHOWN_GAPS else f" and {len(s['gaps']) - SHOWN_GAPS} more gaps"
+    more = "" if s["gap_count"] <= SHOWN_GAPS else f" and {s['gap_count'] - SHOWN_GAPS} more gaps"
     return f"source {s['source']} (AI system {s['ai_system_id']}) misses {s['missing']}: {shown}{more}"
 
 

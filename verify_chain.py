@@ -510,6 +510,8 @@ def verify(
         seen_tenant = trailer.get("tenant_id")
     if type(seen_tenant) is not str or trailer.get("tenant_id") != seen_tenant:
         raise ValueError(f"trailer tenant is not {seen_tenant}")
+    if not system and seen_tenant == NIL_UUID:
+        raise ValueError(f"tenant {NIL_UUID} is reserved for the system chain")
     if pending:
         raise ValueError(f"receipts for missing events: {sorted(pending)}")
     if head is not None and prev.hex() != head.lower():

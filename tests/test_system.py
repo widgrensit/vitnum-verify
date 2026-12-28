@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import sys
+
 from conftest import fixture, verify, write_lines
 
 NIL = "00000000-0000-0000-0000-000000000000"
@@ -140,3 +143,85 @@ def test_system_export_json_and_head(tmp_path, vc):
     assert good.returncode == 0
     assert '"verdict": "ok"' in good.stdout
     assert verify(path, "--system", "--head", "0" * 64).returncode == 1
+
+
+def empty_export(tenant=NIL, **trailer):
+    body = {"tenant_id": tenant, "count": 0, "checkpoints": 0}
+    body.update(trailer)
+    return [{"trailer": body}]
+
+
+def test_reserved_nil_tenant_rejected_in_tenant_mode(tmp_path):
+    path = write_lines(tmp_path / "empty-system.jsonl", empty_export())
+    assert verify(path).returncode == 1
+    assert verify(path, "--tenant", NIL).returncode == 1
+    assert verify(path, "--system").returncode == 0
+    other = write_lines(tmp_path / "empty-tenant.jsonl", empty_export("0193e5a0-0000-7000-8000-000000000001"))
+    assert verify(other).returncode == 0
+    assert verify(other, "--tenant", "0193e5a0-0000-7000-8000-000000000001").returncode == 0
+    assert verify(other, "--system").returncode == 1
+
+
+def test_redacted_only_http_export_for_nil_tenant_rejected(tmp_path):
+    http = {
+        "tenant_id": NIL,
+        "count": 1,
+        "from_seq": 1,
+        "to_seq": 1,
+        "anchor": None,
+        "redacted": 1,
+    }
+    rows = [
+        {"sequence_num": 1, "prev_hash": "0" * 64, "event_hash": "0" * 64, "redacted": True},
+        {"trailer": http},
+    ]
+    path = write_lines(tmp_path / "redacted-nil.jsonl", rows)
+    assert verify(path).returncode == 1
+    assert verify(path, "--tenant", NIL).returncode == 1
+    assert verify(path, "--allow-redacted", "1").returncode == 1
+    assert verify(path, "--system").returncode == 1
+    assert verify(path, "--system", "--allow-redacted", "1").returncode == 1
+
+
+def test_evidence_pack_system_flag(tmp_path, monkeypatch):
+    import importlib.util
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    spec = importlib.util.spec_from_file_location("evidence_pack", os.path.join(root, "evidence_pack.py"))
+    ep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ep)
+    calls = []
+
+    def fake_run(args):
+        calls.append(args)
+        return {"verdict": "ok", "checks": [], "chain": {"status": "ok", "tenant_id": NIL, "head": "0" * 64}}
+
+    monkeypatch.setattr(ep, "run_verifier", fake_run)
+    system = write_system(tmp_path, _vc())
+    out = tmp_path / "pack"
+    monkeypatch.setattr(sys, "argv", ["evidence_pack.py", "build", "--export", system, "--out", str(out), "--system"])
+    assert ep.main() == 0
+    assert "--system" in calls[-1] and "--tenant" not in calls[-1]
+    monkeypatch.setattr(sys, "argv", [
+        "evidence_pack.py", "check", str(out),
+        "--pubkey", fixture("test-keys.json"), "--tsa-ca", fixture("test-tsa-ca.pem"), "--system",
+    ])
+    assert ep.main() == 0
+    assert "--system" in calls[-1] and "--tenant" not in calls[-1]
+    monkeypatch.setattr(sys, "argv", [
+        "evidence_pack.py", "build", "--export", system, "--out", str(tmp_path / "pack2"),
+        "--system", "--tenant", NIL,
+    ])
+    try:
+        ep.main()
+        raise AssertionError("--system with --tenant was accepted")
+    except SystemExit as err:
+        assert err.code == 1
+
+
+def _vc():
+    import conftest
+    spec = __import__("importlib.util").util.spec_from_file_location("verify_chain", conftest.VERIFIER)
+    module = __import__("importlib.util").util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

@@ -91,6 +91,15 @@ def test_known_vectors(vc):
     )
 
 
+def test_full_event_without_stored_payload_is_ok(tmp_path, vc):
+    rows = base()
+    rows[0] = dict(rows[0], payload=None)
+    path = export(tmp_path, vc, rows)
+    result = verify(path)
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.startswith("OK: 8 events")
+
+
 def test_numbered_in_any_order_is_ok(tmp_path, vc):
     path = export(tmp_path, vc, numbered([2, 1, 3, 5, 4, 6, 8, 7]))
     result = verify(path)

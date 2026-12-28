@@ -5,7 +5,7 @@ Usage: verify_chain.py EXPORT.jsonl [--tenant UUID] [--receipt SEQ:HASH ...] [--
                        [--anchor SEQ:HASH] [--full] [--allow-redacted N]
                        [--pubkey KEYS ...] [--checkpoints FILE ...]
                        [--tsa-ca PEM] [--tsa-untrusted PEM] [--max-stamp-delay SECONDS]
-                       [--openssl PATH] [--json]
+                       [--openssl PATH] [--json] [--system]
 
 The export must be a regular file, each line ended by \\n alone, none
 blank and none over 64 Mi characters. Recomputes every payload hash from
@@ -107,6 +107,8 @@ import tempfile
 
 GENESIS = bytes(32)
 TAG = b"vitnum-event"
+SYSTEM_TAG = b"vitnum-system-event"
+NIL_UUID = "00000000-0000-0000-0000-000000000000"
 LATEST = 2
 FIELDS = {
     "hash_version",
@@ -167,10 +169,10 @@ def optional(value: str | None) -> bytes:
     return b"\x00" if value is None else field(value.encode())
 
 
-def event_hash(row: dict, payload_hash: bytes | None, prev_hash: bytes) -> bytes:
+def event_hash(row: dict, payload_hash: bytes | None, prev_hash: bytes, tag: bytes = TAG) -> bytes:
     version = row["hash_version"]
     parts = [
-        field(TAG),
+        field(tag),
         bytes([version]),
         field(row["tenant_id"].encode()),
         field(row["stream"].encode()),
@@ -250,7 +252,7 @@ def export_lines(f):
         yield raw
 
 
-def check_row(row: dict, where: str) -> None:
+def check_row(row: dict, where: str, system: bool = False) -> None:
     fields = FIELDS_V2 if type(row.get("hash_version")) is int and row["hash_version"] >= 2 else FIELDS
     if set(row) != fields:
         raise ValueError(f"{where}: unexpected fields {sorted(set(row) ^ fields)}")
@@ -271,6 +273,22 @@ def check_row(row: dict, where: str) -> None:
     for name in ("occurred_at", "received_at"):
         if not TIMESTAMP.fullmatch(row[name]):
             raise ValueError(f"{where}: {name} is not RFC 3339 UTC with six fraction digits")
+    if system:
+        if row["hash_version"] != 2:
+            raise ValueError(f"{where}: a system chain event has hash_version 2")
+        if row["tenant_id"] != NIL_UUID:
+            raise ValueError(f"{where}: a system chain event tenant_id must be the nil UUID {NIL_UUID}")
+        if row["ai_system_id"] != NIL_UUID:
+            raise ValueError(f"{where}: a system chain event ai_system_id must be the nil UUID {NIL_UUID}")
+        if row["stream"] != "system":
+            raise ValueError(f"{where}: a system chain event stream must be system")
+        if row.get("source") is not None or row.get("source_seq") is not None:
+            raise ValueError(f"{where}: a system chain event has no source or source_seq")
+    else:
+        if row["tenant_id"] == NIL_UUID:
+            raise ValueError(f"{where}: tenant {NIL_UUID} is reserved for the system chain")
+        if row["stream"] == "system":
+            raise ValueError(f"{where}: stream system is reserved for the system chain")
 
 
 def check_source(row: dict, where: str) -> None:
@@ -378,6 +396,8 @@ def content(row: dict, where: str) -> bytes | None:
         if computed.hex() != digest:
             raise ValueError(f"{where}: payload does not match its hash")
         return computed
+    if mode == "full" and payload is None and digest is not None:
+        return bytes.fromhex(digest)
     if mode == "hashed" and payload is None and digest is not None:
         return bytes.fromhex(digest)
     if mode == "none" and payload is None and digest is None:
@@ -401,6 +421,7 @@ def verify(
     marks: dict[int, bytes | None] | None = None,
     anchor: tuple[int, str] | None = None,
     full: bool = False,
+    system: bool = False,
 ):
     prev = GENESIS if anchor is None else bytes.fromhex(anchor[1])
     seq = 0 if anchor is None else anchor[0]
@@ -438,11 +459,13 @@ def verify(
         count += 1
         where = f"sequence {seq}"
         if "redacted" in row:
+            if system:
+                raise ValueError(f"{where}: redacted lines in a system chain export")
             if full:
                 raise ValueError(f"{where}: redacted, and --full allows none")
             check_redacted(row, where)
         else:
-            check_row(row, where)
+            check_row(row, where, system)
         if row["sequence_num"] != seq:
             raise ValueError(f"{where}: sequence gap, found {row['sequence_num']}")
         if bytes.fromhex(row["prev_hash"]) != prev:
@@ -460,9 +483,10 @@ def verify(
             if row["hash_version"] < floor:
                 raise ValueError(f"{where}: hash version went down to {row['hash_version']}")
             floor = row["hash_version"]
-            take_source(sources, row, where)
+            if not system:
+                take_source(sources, row, where)
             payload_hash = content(row, where)
-            computed = event_hash(row, payload_hash, prev)
+            computed = event_hash(row, payload_hash, prev, SYSTEM_TAG if system else TAG)
             if computed.hex() != row["event_hash"]:
                 raise ValueError(f"{where}: event hash does not match its fields")
         prev = computed
@@ -486,6 +510,8 @@ def verify(
         seen_tenant = trailer.get("tenant_id")
     if type(seen_tenant) is not str or trailer.get("tenant_id") != seen_tenant:
         raise ValueError(f"trailer tenant is not {seen_tenant}")
+    if not system and seen_tenant == NIL_UUID:
+        raise ValueError(f"tenant {NIL_UUID} is reserved for the system chain")
     if pending:
         raise ValueError(f"receipts for missing events: {sorted(pending)}")
     if head is not None and prev.hex() != head.lower():
@@ -988,7 +1014,7 @@ def checkpoint_main(args) -> int:
     marks: dict[int, bytes | None] = {}
     chain = {"check": "chain"}
     span = {"last": sys.maxsize, "lists_checkpoints": True, "redacted": 0, "sources": []}
-    tenant = args.tenant
+    tenant = NIL_UUID if args.system else args.tenant
     args.anchor_seq = 0
     try:
         anchor = anchor_from(args.anchor)
@@ -1005,8 +1031,8 @@ def checkpoint_main(args) -> int:
     try:
         receipts = receipts_from(args.receipt)
         with open_export(args.export) as f:
-            tenant, count, head, span = verify(export_lines(f), args.tenant, args.head, receipts, found, marks,
-                                              anchor=anchor, full=args.full)
+            tenant, count, head, span = verify(export_lines(f), tenant, args.head, receipts, found, marks,
+                                              anchor=anchor, full=args.full, system=args.system)
         chain.update(status="ok", tenant_id=tenant, count=count, head=head.hex(), redacted=span["redacted"],
                      line=f"OK: {count} events, tenant {tenant}, head {head.hex()}{notes(anchor, count, span)}")
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
@@ -1093,6 +1119,12 @@ def main() -> int:
     parser = Parser(description=__doc__.splitlines()[0])
     parser.add_argument("export")
     parser.add_argument("--tenant", help="every event must belong to this tenant")
+    parser.add_argument(
+        "--system",
+        action="store_true",
+        help="verify a system chain export (installation-wide operator events): the nil tenant and AI "
+        f"system ({NIL_UUID}), stream system, no source, hash version 2 and the vitnum-system-event tag",
+    )
     parser.add_argument("--head", help="the chain must end at this event hash")
     parser.add_argument(
         "--receipt",
@@ -1121,6 +1153,8 @@ def main() -> int:
     )
     add_checkpoint_args(parser)
     args = parser.parse_args()
+    if args.system and args.tenant is not None:
+        parser.error("--system and --tenant cannot be combined")
     if os.name == "nt":
         os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     if args.pubkey or args.checkpoints or args.tsa_ca or args.json or has_checkpoints(args.export):
@@ -1130,7 +1164,8 @@ def main() -> int:
         anchor = anchor_from(args.anchor)
         with open_export(args.export) as f:
             tenant, count, head, span = verify(
-                export_lines(f), args.tenant, args.head, receipts, anchor=anchor, full=args.full
+                export_lines(f), NIL_UUID if args.system else args.tenant, args.head, receipts,
+                anchor=anchor, full=args.full, system=args.system
             )
     except Exception as err:  # noqa: BLE001 - every failure is a FAIL verdict
         print(shown(f"FAIL: {err}"))

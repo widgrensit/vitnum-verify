@@ -87,6 +87,28 @@ chosen at random when the source starts, and nothing else: no host name
 or anything that could be personal data. `source_seq` is an integer from
 1. An event has both or neither; with neither, both are `absent`.
 
+### 2.3 System chain
+
+Installation-wide operator actions (ADR 0002, ADR 0005) are recorded in a
+system chain. It has the same envelope version 2 fields and version byte,
+hashed with a different tag, `vitnum-system-event`:
+
+```
+event_hash = SHA-256(
+    field("vitnum-system-event") || 0x02 ||
+    ...the fields of section 2.2 in the same order...
+)
+```
+
+The tag is part of the chain's domain: a tenant chain hashes with
+`vitnum-event`, a system chain with `vitnum-system-event`, and an event
+hash from one is never valid in the other. In a system chain:
+`hash_version` is 2; `tenant_id` and `ai_system_id` are the nil UUID
+`00000000-0000-0000-0000-000000000000`; `stream` is `system`; and there is
+no `source` or `source_seq` (both `absent`). System chain events are never
+redacted. Checkpoints for the system chain use section 5 unchanged with
+the nil UUID as `tenant_id`.
+
 ## 3. Chain rules
 
 A tenant has one chain. For the events sorted by `sequence_num`:
@@ -383,6 +405,13 @@ An export from `GET /v1/export` holds no checkpoint lines and its trailer
 no `checkpoints` count; checkpoints kept from `GET /v1/checkpoints` are
 then checked against the chain only, not against the export's list.
 
+A system-chain export uses the file export layout with the nil UUID as
+the trailer `tenant_id`, no redacted lines and no `source` on any event.
+`verify_chain.py --system` checks it with the system tag of section 2.3,
+requires those fields on every event, and refuses a mixed or
+tenant-tagged export; without `--system` a system-chain export fails, and
+`--system` cannot be combined with `--tenant`.
+
 ## 6. Time stamps (RFC 3161)
 
 Each checkpoint is sent to every configured time-stamping authority (TSA)
@@ -430,8 +459,12 @@ signed and without a token; vitnum retries.
 Given an export, your pinned public keys, the checkpoints you kept, and
 your TSA CA certificates:
 
-1. Read the export as section 4, collecting checkpoint lines.
-2. Walk the events applying section 3, sources included, remembering the event hash at
+1. Read the export as section 4, collecting checkpoint lines. Choose the
+   chain kind: a tenant chain (the default, or `--tenant`), or a system
+   chain (`--system`, section 2.3), which selects the hash tag and the
+   required nil-UUID fields.
+2. Walk the events applying section 3, sources included (a system chain
+   has none), remembering the event hash at
    every sequence number a checkpoint (from the export or kept) names.
 3. Check the trailer.
 4. Check every checkpoint, exported and kept, as section 5.3.
@@ -464,6 +497,9 @@ unsigned checkpoints of one event: check them as step 4 without the
 signature.
 
 ## 8. Evidence pack
+
+`evidence_pack.py build` and `check` take `--system` for a system-chain
+export (section 2.3), passed to the verifier.
 
 `evidence_pack.py build` writes a directory:
 

@@ -168,7 +168,9 @@ def build(args) -> int:
     os.chmod(root, 0o700)
     verify_args = [os.path.join(evidence, "chain.jsonl")]
     copy_in(args.export, evidence, "chain.jsonl")
-    if args.tenant:
+    if args.system:
+        verify_args += ["--system"]
+    elif args.tenant:
         verify_args += ["--tenant", args.tenant]
     for i, path in enumerate(args.checkpoints, 1):
         name = f"checkpoints-{i}.json"
@@ -297,7 +299,9 @@ def trust(root: str, args, listed: dict) -> tuple[list[str], list[str]]:
     verify_args += ["--tsa-ca", os.path.abspath(args.tsa_ca)]
     if args.tsa_untrusted:
         verify_args += ["--tsa-untrusted", os.path.abspath(args.tsa_untrusted)]
-    if args.tenant:
+    if args.system:
+        verify_args += ["--system"]
+    elif args.tenant:
         verify_args += ["--tenant", args.tenant]
     return verify_args + range_args(args), notes
 
@@ -559,6 +563,8 @@ def main() -> int:
     b.add_argument("--tsa-ca")
     b.add_argument("--tsa-untrusted")
     b.add_argument("--tenant")
+    b.add_argument("--system", action="store_true",
+                   help="passed to verify_chain.py: verify a system chain export")
     b.add_argument("--anchor", metavar="SEQ:HASH", help="passed to verify_chain.py, for a range export")
     b.add_argument("--full", action="store_true", help="passed to verify_chain.py: refuse redacted lines")
     b.add_argument("--allow-redacted", type=int, default=0, metavar="N", help="passed to verify_chain.py")
@@ -571,12 +577,16 @@ def main() -> int:
     c.add_argument("--tsa-ca", required=True, metavar="PEM", help="your TSA CA certificates")
     c.add_argument("--tsa-untrusted", metavar="PEM", help="intermediate TSA certificates")
     c.add_argument("--tenant", help="every event must belong to this tenant")
+    c.add_argument("--system", action="store_true",
+                   help="verify a system chain export, as verify_chain.py does")
     c.add_argument("--anchor", metavar="SEQ:HASH", help="your anchor for a range export, as verify_chain.py takes it")
     c.add_argument("--full", action="store_true", help="refuse redacted lines, as verify_chain.py does")
     c.add_argument("--allow-redacted", type=int, default=0, metavar="N",
                    help="accept up to N redacted lines, as verify_chain.py does")
     c.add_argument("--openssl", metavar="PATH", help="the openssl to run, as verify_chain.py takes it")
     args = parser.parse_args()
+    if args.system and args.tenant is not None:
+        parser.error("--system and --tenant cannot be combined")
     if os.name == "nt":
         os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     return build(args) if args.command == "build" else check(args)

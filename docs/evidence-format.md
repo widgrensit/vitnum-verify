@@ -50,12 +50,16 @@ is 32 zero bytes.
 
 | Mode | `payload` | `payload_hash` | `commitment_scheme` |
 |---|---|---|---|
-| `full` | base64 of the stored bytes | SHA-256 of those bytes | null |
+| `full` | base64 of the stored bytes, or null when stored apart or erased | SHA-256 of those bytes | null |
 | `hashed` | null | the client's hash | the client's scheme, or null |
 | `none` | null | null | null |
 
-For `full`, recompute `payload_hash` from the decoded bytes; the base64
-must be canonical (re-encoding the bytes gives the same text).
+For `full` with a payload, recompute `payload_hash` from the decoded
+bytes; the base64 must be canonical (re-encoding the bytes gives the same
+text). For `full` with `payload` null, the content is not checked: it is
+stored apart in the content store (`payload_hash` is then a SHA-256 the
+verifier can check only if it is given the content) or was erased; the
+`payload_hash` is still required and must be 64 lowercase hex digits.
 
 `stream` names the chain within the tenant: `main` today, and an AI
 system's own chain once a tenant has one per AI system.

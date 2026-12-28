@@ -378,6 +378,8 @@ def content(row: dict, where: str) -> bytes | None:
         if computed.hex() != digest:
             raise ValueError(f"{where}: payload does not match its hash")
         return computed
+    if mode == "full" and payload is None and digest is not None:
+        return bytes.fromhex(digest)
     if mode == "hashed" and payload is None and digest is not None:
         return bytes.fromhex(digest)
     if mode == "none" and payload is None and digest is None:
